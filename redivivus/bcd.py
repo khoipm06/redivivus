@@ -42,6 +42,8 @@ class BcdManager:
 
     def __init__(self, run_cmd_fn=None):
         self._run_cmd = run_cmd_fn or self._default_run_cmd
+        # Human-readable detail for the last failure, for surfacing to the caller.
+        self.last_error: Optional[str] = None
 
     @staticmethod
     def _default_run_cmd(cmd: List[str], input_str: Optional[str] = None) -> Tuple[int, str, str]:
@@ -56,10 +58,13 @@ class BcdManager:
                 text=True,
                 check=False,
                 env=env,
+                timeout=30,
             )
             return p.returncode, p.stdout, p.stderr
         except FileNotFoundError:
             return 127, "", f"Command not found: {cmd[0]}"
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Command timed out: {' '.join(cmd)}"
         except Exception as ex:
             return 1, "", str(ex)
 
@@ -178,7 +183,7 @@ class BcdManager:
                 return False
 
         # Synthesize complete BCD parameters and device elements
-        self.configure_bcd(
+        configured = self.configure_bcd(
             target_path=target_path,
             boot_mode=boot_mode,
             windows_partition=windows_partition,
@@ -186,8 +191,15 @@ class BcdManager:
             description=description,
             timeout=timeout,
         )
+        if not configured:
+            if not self.last_error:
+                self.last_error = "BCD configuration step failed without a detailed error"
+            return False
 
-        return self.is_valid_hive(target_path)
+        if not self.is_valid_hive(target_path):
+            self.last_error = f"BCD target {target_path} failed hive validation after configuration"
+            return False
+        return True
 
     def configure_bcd(
         self,
@@ -202,6 +214,7 @@ class BcdManager:
         Customizes BCD entries.
         Uses hivexsh to synthesize a complete BCD hive with bootmgr and Windows OS Loader.
         """
+        self.last_error = None
         target_path = Path(target_path)
         hivex_bin = shutil.which("hivexsh")
         if hivex_bin:
@@ -222,7 +235,11 @@ class BcdManager:
                 esp_partition=esp_partition,
             )
 
-        return self.is_valid_hive(target_path)
+        self.last_error = (
+            "hivexsh is not installed; cannot configure the PCAT/BIOS BCD hive. "
+            "Install it (e.g. 'apt install libhivex-bin' / 'dnf install hivex') and retry."
+        )
+        return False
 
     def _patch_uefi_template_binary(
         self,
@@ -231,7 +248,23 @@ class BcdManager:
         esp_partition: Optional[PartitionInfo] = None,
     ) -> bool:
         """In-place binary replacement of null 88-byte partition device elements in canonical UEFI template."""
+        if not (windows_partition and esp_partition):
+            self.last_error = "Binary BCD patch requires both the Windows and ESP partition info (device elements cannot be zero)."
+            return False
+        have_guids = (
+            esp_partition.part_uuid
+            and esp_partition.disk_guid
+            and windows_partition.part_uuid
+            and windows_partition.disk_guid
+        )
+        if not have_guids:
+            self.last_error = (
+                "Binary BCD patch requires GPT partition UUIDs and disk GUIDs for both the Windows "
+                "partition and the ESP (MBR/partial data is not supported by the fallback patcher)."
+            )
+            return False
         if not target_path.exists():
+            self.last_error = f"BCD target {target_path} does not exist for in-place patching"
             return False
         try:
             content = bytearray(target_path.read_bytes())
@@ -242,7 +275,12 @@ class BcdManager:
             )
             count = content.count(placeholder)
             if count != 3:
-                return self.is_valid_hive(target_path)
+                self.last_error = (
+                    f"BCD template placeholder mismatch (expected 3 unconfigured device elements, "
+                    f"found {count}); refusing to report an unconfigured hive as success. "
+                    "Install hivex (hivexsh) to configure the BCD properly."
+                )
+                return False
 
             esp_elem = self.construct_partition_device_element(
                 part_uuid=esp_partition.part_uuid if esp_partition else None,
@@ -270,7 +308,8 @@ class BcdManager:
 
             target_path.write_bytes(bytes(content))
             return self.is_valid_hive(target_path)
-        except Exception:
+        except Exception as ex:
+            self.last_error = f"Binary BCD patch failed: {ex}"
             return False
 
     def _configure_with_hivex(
@@ -327,32 +366,36 @@ class BcdManager:
         else:
             win_elem = self.construct_partition_device_element(is_gpt=(boot_mode == BootMode.UEFI))
 
+        # Hive element names are matched case-insensitively by Windows; normalize
+        # so mixed-case source templates don't trigger spurious 'add' collisions.
+        norm = lambda s: s.strip().lower()
+
         # 3. Query existing objects to avoid 'add: File exists'
         ret, stdout, _ = self._run_cmd(["hivexsh", str(target_path)], input_str="cd \\Objects\nls\n")
-        existing_objs = {line.strip() for line in stdout.splitlines() if line.strip().startswith("{")}
+        existing_objs = {norm(line) for line in stdout.splitlines() if line.strip().startswith("{")}
 
         # Query existing elements for bootmgr
         existing_bootmgr_elems = set()
-        if self.BOOTMGR_GUID in existing_objs:
+        if norm(self.BOOTMGR_GUID) in existing_objs:
             ret, stdout, _ = self._run_cmd(
                 ["hivexsh", str(target_path)],
                 input_str=f"cd \\Objects\\{self.BOOTMGR_GUID}\\Elements\nls\n",
             )
-            existing_bootmgr_elems = {line.strip() for line in stdout.splitlines() if line.strip()}
+            existing_bootmgr_elems = {norm(line) for line in stdout.splitlines() if line.strip()}
 
         # Query existing elements for OS loader
         existing_loader_elems = set()
-        if self.WINDOWS_LOADER_GUID in existing_objs:
+        if norm(self.WINDOWS_LOADER_GUID) in existing_objs:
             ret, stdout, _ = self._run_cmd(
                 ["hivexsh", str(target_path)],
                 input_str=f"cd \\Objects\\{self.WINDOWS_LOADER_GUID}\\Elements\nls\n",
             )
-            existing_loader_elems = {line.strip() for line in stdout.splitlines() if line.strip()}
+            existing_loader_elems = {norm(line) for line in stdout.splitlines() if line.strip()}
 
         cmds: List[str] = []
 
         def set_elem(elem_id: str, val_line: str, existing_set: set):
-            if elem_id not in existing_set:
+            if norm(elem_id) not in existing_set:
                 cmds.append(f"add {elem_id}")
             cmds.append(f"cd {elem_id}")
             cmds.append("setval 1")
@@ -362,7 +405,7 @@ class BcdManager:
 
         # 4. Configure {9dea862c-5cdd-4e70-acc1-f32b344d4795} (bootmgr)
         cmds.append("cd \\Objects")
-        if self.BOOTMGR_GUID not in existing_objs:
+        if norm(self.BOOTMGR_GUID) not in existing_objs:
             cmds.append(f"add {self.BOOTMGR_GUID}")
             cmds.append(f"cd {self.BOOTMGR_GUID}")
             cmds.append("add Elements")
@@ -385,7 +428,7 @@ class BcdManager:
 
         # 5. Configure {b012b84d-c47c-4ed5-b722-c0c42163e569} (Windows OS Loader)
         cmds.append("cd \\Objects")
-        if self.WINDOWS_LOADER_GUID not in existing_objs:
+        if norm(self.WINDOWS_LOADER_GUID) not in existing_objs:
             cmds.append(f"add {self.WINDOWS_LOADER_GUID}")
             cmds.append(f"cd {self.WINDOWS_LOADER_GUID}")
             cmds.append("add Elements")
@@ -408,7 +451,29 @@ class BcdManager:
         script = "\n".join(cmds) + "\n"
 
         ret, stdout, stderr = self._run_cmd(["hivexsh", "-w", str(target_path)], input_str=script)
-        return ret == 0
+        if ret != 0:
+            detail = (stderr or stdout or "").strip().splitlines()
+            self.last_error = "hivexsh: " + (detail[-1] if detail else f"exit code {ret}")
+            return False
+        return True
+
+    @staticmethod
+    def bcd_contains_guid(bcd_path: Path, guid: str) -> Optional[bool]:
+        """True/False if the raw hive contains the GUID in Windows little-endian byte form,
+        or None when the check is not applicable (non-GUID partition scheme, unreadable file).
+
+        BCD stores GUIDs as raw 16-byte little-endian values inside REG_BINARY elements,
+        so a raw byte search is a reliable, tool-independent presence check.
+        """
+        try:
+            needle = uuid.UUID(str(guid).strip("{}")).bytes_le
+        except (ValueError, AttributeError, TypeError):
+            # Not a 128-bit GUID (e.g. MBR disk signature): cannot check, don't fail closed.
+            return None
+        try:
+            return needle in Path(bcd_path).read_bytes()
+        except OSError:
+            return None
 
     def inspect_bcd(self, bcd_path: Path) -> Dict[str, Any]:
         """Reads high-level diagnostic metadata from BCD hive."""
