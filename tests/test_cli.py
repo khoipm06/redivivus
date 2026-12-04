@@ -353,10 +353,45 @@ class TestCli(unittest.TestCase):
                     buf = io.StringIO()
                     with redirect_stdout(buf):
                         ret = main(["recover", "--mode", "BIOS"])
-                    self.assertEqual(ret, 0)
+                    # Declining the confirmation exits non-zero; nothing was executed
+                    self.assertEqual(ret, 1)
                     # Check mount command had rw
                     mount_cmds = [c for c in commands_run if len(c) > 0 and c[0] == "mount"]
                     self.assertTrue(any("rw" in c for c in mount_cmds))
+
+
+    @patch.object(SystemScanner, "run_full_scan")
+    def test_cli_recover_explicit_win_overrides_detection(self, mock_scan):
+        """--win pointing at an existing-but-undetected partition is accepted explicitly."""
+        report = _create_mock_scan_report(has_windows=False, has_esp=True, uefi=True)
+        # Re-add the raw partition without a detection result
+        win_part = PartitionInfo(
+            device="/dev/sda2", disk="/dev/sda", part_num=2, fstype="ntfs",
+            mount_point="/mnt/windows", is_mounted=True, pttype="gpt",
+            role=PartitionRole.WINDOWS_OS,
+        )
+        report.partitions.append(win_part)
+        mock_scan.return_value = report
+
+        with patch("os.geteuid", return_value=0):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                ret = main(["recover", "--dry-run", "--win", "/dev/sda2", "-y"])
+        out = buf.getvalue()
+        self.assertEqual(ret, 0)
+        self.assertIn("not auto-detected", out)
+        self.assertIn("/dev/sda2", out)
+
+    @patch.object(SystemScanner, "run_full_scan")
+    def test_cli_recover_dry_run_skips_partition_probing(self, mock_scan):
+        """--dry-run must not probe (mount) unmounted partitions."""
+        report = _create_mock_scan_report()
+        mock_scan.return_value = report
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            main(["recover", "--dry-run", "-y"])
+        _, kwargs = mock_scan.call_args
+        self.assertEqual(kwargs.get("probe_unmounted"), False)
 
 
 if __name__ == "__main__":

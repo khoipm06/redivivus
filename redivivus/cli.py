@@ -474,7 +474,12 @@ def cmd_recover(args: argparse.Namespace) -> int:
     scanner = SystemScanner()
     engine = RecoveryEngine()
 
-    report = scanner.run_full_scan(probe_unmounted=True)
+    # Dry-run must not touch the system: probing unmounted Windows partitions
+    # requires mounting them (even read-only), so skip probing entirely.
+    probe = not args.dry_run
+    if not probe:
+        print(dim("  Dry-run: skipping probe mounts of unmounted partitions."))
+    report = scanner.run_full_scan(probe_unmounted=probe)
 
     # 1. Determine Windows target
     windows_target: Optional[WindowsInstallation] = None
@@ -484,11 +489,22 @@ def cmd_recover(args: argparse.Namespace) -> int:
                 windows_target = w
                 break
         if not windows_target:
-            print(bold_red(f"Error: Specified Windows partition '{args.win}' not found or invalid."))
-            return 1
+            # A partition that exists but failed heuristic detection (e.g. damaged
+            # installation) is still a valid recovery target when explicitly requested.
+            cand = next((p for p in report.partitions if p.device == args.win), None)
+            if cand is None:
+                print(bold_red(f"Error: Specified Windows partition '{args.win}' not found or invalid."))
+                return 1
+            print(f"  {bold_yellow('Note:')} '{args.win}' was not auto-detected as Windows;")
+            print("        proceeding because it was explicitly requested. Bootability of the")
+            print("        installation could not be verified (bootmgfw/BCD may be missing).")
+            windows_target = WindowsInstallation(partition=cand, product_name="Windows (user-specified)")
     else:
         if not report.windows_installations:
-            print(bold_red("Error: No Windows installations detected on this machine."))
+            hint = ""
+            if args.dry_run:
+                hint = " (partition probing is skipped in --dry-run; re-run without it or pass --win explicitly)"
+            print(bold_red(f"Error: No Windows installations detected on this machine.{hint}"))
             return 1
         elif len(report.windows_installations) == 1:
             windows_target = report.windows_installations[0]
@@ -510,8 +526,15 @@ def cmd_recover(args: argparse.Namespace) -> int:
                     esp_target = e
                     break
             if not esp_target:
-                print(bold_red(f"Error: Specified ESP partition '{args.esp}' not found or invalid."))
-                return 1
+                # Honor an explicit ESP even if auto-detection missed it (e.g. unusual flags)
+                cand = next((p for p in report.partitions if p.device == args.esp), None)
+                if cand is not None and cand.fstype in ("vfat", "fat32", "fat16"):
+                    cand.is_esp = True
+                    esp_target = cand
+                    print(f"  {bold_yellow('Note:')} using '{args.esp}' as ESP even though it was not auto-detected.")
+                else:
+                    print(bold_red(f"Error: Specified ESP partition '{args.esp}' not found or is not a FAT/FAT32 partition."))
+                    return 1
         else:
             if not report.esp_partitions:
                 print(bold_red("Error: No EFI System Partition (ESP) found. Cannot proceed with UEFI recovery."))
@@ -562,6 +585,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
             set_first=getattr(args, "set_first", False),
             backup_esp=not args.no_backup,
             dry_run=args.dry_run,
+            backup_dir=getattr(args, "backup_dir", None),
         )
 
         print(bold_cyan("\n[ Planned Recovery Actions ]"))
@@ -582,7 +606,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
             reply = input("Proceed with recovery execution? [y/N]: ").strip().lower()
             if reply not in ("y", "yes"):
                 print(yellow("Recovery cancelled by user."))
-                return 0
+                return 1
 
         if not win_mount:
             print(bold_red("Error: Windows partition could not be mounted. Cannot proceed."))
@@ -670,6 +694,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--no-nvram", action="store_true", help="Skip modifying UEFI NVRAM boot entries")
     p_rec.add_argument("--set-first", action="store_true", help="Prioritize Windows in UEFI NVRAM boot order (default: False to preserve GRUB)")
     p_rec.add_argument("--no-backup", action="store_true", help="Skip creating safety pre-flight backup")
+    p_rec.add_argument("--backup-dir", type=str, default=None, help="Directory for pre-flight backups (default: /var/backups/redivivus for root, else per-user temp dir)")
     p_rec.add_argument("-y", "--yes", action="store_true", help="Auto-confirm all prompts")
 
     return parser
