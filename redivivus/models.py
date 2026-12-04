@@ -118,6 +118,7 @@ class EfiBootEntry:
     file_path: Optional[str] = None
     disk_device: Optional[str] = None
     partition_num: Optional[int] = None
+    partition_guid: Optional[str] = None
 
     def is_windows_manager(self) -> bool:
         label_lower = self.label.lower()
@@ -132,6 +133,7 @@ class EfiBootEntry:
             "file_path": self.file_path,
             "disk_device": self.disk_device,
             "partition_num": self.partition_num,
+            "partition_guid": self.partition_guid,
             "is_windows": self.is_windows_manager(),
         }
 
@@ -178,6 +180,7 @@ class RecoveryPlan:
     update_nvram: bool = True
     set_first: bool = False
     dry_run: bool = False
+    backup_dir: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -199,6 +202,7 @@ class RecoveryPlan:
             "update_nvram": self.update_nvram,
             "set_first": self.set_first,
             "dry_run": self.dry_run,
+            "backup_dir": self.backup_dir,
         }
 
 

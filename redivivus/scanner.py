@@ -6,7 +6,9 @@ EFI System Partitions, and UEFI NVRAM boot entries.
 import json
 import os
 import re
+import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple, Any
 
@@ -29,7 +31,7 @@ class SystemScanner:
         self._run_cmd = run_cmd_fn or self._default_run_cmd
 
     @staticmethod
-    def _default_run_cmd(cmd: List[str]) -> Tuple[int, str, str]:
+    def _default_run_cmd(cmd: List[str], timeout: int = 120) -> Tuple[int, str, str]:
         try:
             p = subprocess.run(
                 cmd,
@@ -37,10 +39,13 @@ class SystemScanner:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
+                timeout=timeout,
             )
             return p.returncode, p.stdout, p.stderr
         except FileNotFoundError:
             return 127, "", f"Command not found: {cmd[0]}"
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Command timed out after {timeout}s: {cmd[0]}"
         except Exception as ex:
             return 1, "", str(ex)
 
@@ -59,7 +64,7 @@ class SystemScanner:
             "-J",
             "-b",
             "-o",
-            "NAME,KNAME,PKNAME,PATH,TYPE,FSTYPE,LABEL,UUID,PARTUUID,SIZE,MOUNTPOINT,MOUNTPOINTS,PARTFLAGS,PTTYPE,PTUUID,START",
+            "NAME,KNAME,PKNAME,PATH,TYPE,FSTYPE,LABEL,UUID,PARTUUID,SIZE,MOUNTPOINT,MOUNTPOINTS,PARTFLAGS,PTTYPE,PTUUID,PARTTYPE,START",
         ]
         ret, stdout, stderr = self._run_cmd(cmd)
         if ret != 0 or not stdout.strip():
@@ -124,7 +129,8 @@ class SystemScanner:
 
                 # Check if this is an ESP partition
                 partflags = (dev.get("partflags") or "").lower()
-                is_esp = self._check_is_esp(fstype, label, partflags, mount_point, part_uuid)
+                part_type = (dev.get("parttype") or "").lower()
+                is_esp = self._check_is_esp(fstype, label, partflags, mount_point, part_uuid, part_type)
                 is_boot_flag = "boot" in partflags or is_esp
 
                 role = PartitionRole.UNKNOWN
@@ -214,7 +220,8 @@ class SystemScanner:
                     label = current.get("LABEL")
                     part_num = self._extract_part_num(dev_path)
                     disk = self._infer_parent_disk(dev_path)
-                    is_esp = self._check_is_esp(fstype, label or "", "", None, part_uuid)
+                    part_type = (current.get("PART_ENTRY_TYPE") or "").lower()
+                    is_esp = self._check_is_esp(fstype, label or "", "", None, part_uuid, part_type)
                     role = PartitionRole.ESP if is_esp else (
                         PartitionRole.WINDOWS_OS if fstype in ("ntfs", "fuseblk") else PartitionRole.UNKNOWN
                     )
@@ -260,7 +267,10 @@ class SystemScanner:
             dev_path = current["DEVNAME"]
             disk = self._infer_parent_disk(dev_path)
             fstype = current.get("TYPE", "").lower()
-            is_esp = self._check_is_esp(fstype, current.get("LABEL") or "", "", None, current.get("PARTUUID"))
+            is_esp = self._check_is_esp(
+                fstype, current.get("LABEL") or "", "", None, current.get("PARTUUID"),
+                (current.get("PART_ENTRY_TYPE") or "").lower(),
+            )
             ptuuid_str = current.get("PTUUID") or self._get_disk_identifier(disk)
             disk_guid = None
             disk_signature = 0
@@ -325,10 +335,24 @@ class SystemScanner:
 
     @staticmethod
     def _check_is_esp(
-        fstype: str, label: str, partflags: str, mount_point: Optional[str], part_uuid: Optional[str]
+        fstype: str,
+        label: str,
+        partflags: str,
+        mount_point: Optional[str],
+        part_uuid: Optional[str],
+        part_type: Optional[str] = None,
     ) -> bool:
         if fstype not in ("vfat", "fat32", "fat16"):
             return False
+        # Strongest signal: GPT partition type GUID for EFI System Partition
+        if part_type:
+            normalized = part_type.strip().lower().strip("{}")
+            # GPT EFI System partition type GUID (bare or with trailing braces),
+            # or sgdisk-style short code 'ef00'
+            if normalized == SystemScanner.ESP_GPT_GUID or normalized.startswith("c12a7328-"):
+                return True
+            if normalized == "ef00":
+                return True
         label_lower = label.lower()
         if "esp" in partflags or "boot" in partflags:
             return True
@@ -507,11 +531,18 @@ class SystemScanner:
         return product_name, version_build
 
     def _mount_ro_temp(self, device: str) -> Optional[str]:
-        temp_dir = f"/tmp/redivivus_probe_{os.getpid()}_{Path(device).name}"
-        os.makedirs(temp_dir, exist_ok=True)
-        ret, _, _ = self._run_cmd(["mount", "-o", "ro", device, temp_dir])
-        if ret == 0:
-            return temp_dir
+        try:
+            temp_dir = tempfile.mkdtemp(prefix=f"redivivus_probe_{Path(device).name}_")
+        except OSError:
+            return None
+        # Try the kernel's native handling first, then ntfs-3g for NTFS devices
+        attempts = [["mount", "-o", "ro", device, temp_dir]]
+        if shutil.which("ntfs-3g"):
+            attempts.append(["mount", "-t", "ntfs-3g", "-o", "ro", device, temp_dir])
+        for cmd in attempts:
+            ret, _, _ = self._run_cmd(cmd)
+            if ret == 0:
+                return temp_dir
         try:
             os.rmdir(temp_dir)
         except OSError:
@@ -576,9 +607,24 @@ class SystemScanner:
                     raw_match = re.search(r"[/\\\\]+EFI[/\\\\][^\s()]*?\.(?:efi|EFI)", details)
                     file_path = raw_match.group(0).lstrip("/") if raw_match else None
 
-                # Extract HD partition number e.g. HD(1,GPT,...) or HD(2,MBR,...)
-                hd_match = re.search(r"HD\((\d+),", details)
-                part_num = int(hd_match.group(1)) if hd_match else None
+                # Extract partition number and partition GUID/signature from HD(...)
+                # e.g. HD(1,GPT,0000003f-3190-...-db017e000000,0x800,0x89800)
+                part_num: Optional[int] = None
+                partition_guid: Optional[str] = None
+                hd_match = re.search(
+                    r"HD\((\d+)\s*,\s*([^,)]+)\s*,\s*([^,)\s]+)",
+                    details,
+                )
+                if hd_match:
+                    try:
+                        part_num = int(hd_match.group(1))
+                    except ValueError:
+                        part_num = None
+                    raw_guid = hd_match.group(3).strip().strip("{}").lower()
+                    if raw_guid.startswith("0x"):
+                        raw_guid = raw_guid[2:]
+                    if raw_guid:
+                        partition_guid = raw_guid
 
                 entries.append(
                     EfiBootEntry(
@@ -587,6 +633,7 @@ class SystemScanner:
                         active=active,
                         file_path=file_path,
                         partition_num=part_num,
+                        partition_guid=partition_guid,
                     )
                 )
 
