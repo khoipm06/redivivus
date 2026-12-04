@@ -197,8 +197,11 @@ sudo redivivus recover --win /dev/sda2 --esp /dev/sda1 --mode UEFI -y
 | `--no-fallback` | Skip deploying `\EFI\Boot\bootx64.efi` |
 | `--no-nvram` | Skip modifying motherboard UEFI NVRAM entries |
 | `--no-backup` | Skip pre-flight safety backup of existing ESP files |
+| `--backup-dir <dir>` | Where pre-flight backups are stored (default: `/var/backups/redivivus` for root, otherwise a per-user temp directory). Backups are never written to the ESP itself |
 | `-y`, `--yes` | Confirm all prompts automatically |
 | `--json` | Format scan output as JSON |
+
+Cancelling the confirmation prompt exits with status 1. Recovery only reports success when the deployed boot files verify and the BCD hive validates; a failed BCD or deploy step is an error, not a warning. Pre-flight backups are taken before any boot files are modified; if the backup cannot be created, recovery aborts without touching the ESP.
 
 ---
 
