@@ -6,7 +6,7 @@ deploys boot assets, patches BCD, updates NVRAM, and verifies recovery integrity
 import os
 import shutil
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import List, Optional
 
 from redivivus.bcd import BcdManager
 from redivivus.deployer import BootDeployer
@@ -20,6 +20,10 @@ from redivivus.models import (
     WindowsInstallation,
 )
 from redivivus.nvram import NvramManager
+
+
+class _EarlyExit(Exception):
+    """Abort recovery before any destructive step; errors were already recorded."""
 
 
 class RecoveryEngine:
@@ -46,6 +50,7 @@ class RecoveryEngine:
         set_first: bool = False,
         backup_esp: bool = True,
         dry_run: bool = False,
+        backup_dir: Optional[str] = None,
     ) -> RecoveryPlan:
         """Constructs an atomic, step-by-step recovery plan."""
         actions: List[ActionItem] = []
@@ -172,6 +177,7 @@ class RecoveryEngine:
             update_nvram=update_nvram,
             set_first=set_first,
             dry_run=dry_run,
+            backup_dir=backup_dir,
         )
 
     def execute_recovery(
@@ -209,12 +215,35 @@ class RecoveryEngine:
 
                 target_ms_boot = esp_root / "EFI" / "Microsoft" / "Boot"
 
-                # Step 1: Backup existing boot directory
+                # Step 0: ESP free-space preflight — never start a partial deploy on a full filesystem
+                try:
+                    needed = self.deployer.estimate_uefi_source_size(win_root) + 16 * 1024 * 1024
+                    free_bytes = shutil.disk_usage(esp_root).free
+                    if free_bytes < needed:
+                        errors.append(
+                            f"Not enough space on ESP {esp_root}: need ~{needed // (1024 * 1024)} MiB, "
+                            f"only {free_bytes // (1024 * 1024)} MiB free. Aborting before modifying the ESP."
+                        )
+                        raise _EarlyExit
+                except OSError as ex:
+                    errors.append(f"Unable to check free space on ESP {esp_root}: {ex}")
+                    raise _EarlyExit
+
+                # Step 1: Backup existing boot directory (abort if requested but impossible)
                 if plan.backup_esp and target_ms_boot.parent.exists():
-                    backed_up = self.deployer.backup_existing_boot_dir(target_ms_boot.parent)
+                    backup_parent = Path(plan.backup_dir) if plan.backup_dir else None
+                    backed_up = self.deployer.backup_existing_boot_dir(
+                        target_ms_boot.parent, backup_parent=backup_parent
+                    )
                     if backed_up:
                         backup_path_str = str(backed_up)
                         messages.append(f"Saved pre-flight backup to {backup_path_str}")
+                    else:
+                        errors.append(
+                            "Backup of the existing EFI/Microsoft directory failed; aborting before "
+                            "making any changes. Re-run with --no-backup to skip the backup step."
+                        )
+                        raise _EarlyExit
 
                 # Step 2: Deploy UEFI boot assets
                 deploy_ok, actions, deploy_errs = self.deployer.deploy_uefi_boot_assets(
@@ -251,7 +280,11 @@ class RecoveryEngine:
                 if bcd_ok:
                     messages.append(f"BCD hive successfully created at {target_bcd}")
                 else:
-                    errors.append(f"Failed to generate valid BCD hive at {target_bcd}")
+                    detail = getattr(self.bcd, "last_error", None)
+                    errors.append(
+                        f"Failed to generate valid BCD hive at {target_bcd}"
+                        + (f": {detail}" if detail else "")
+                    )
 
                 # Step 4: NVRAM registration
                 if plan.update_nvram and plan.esp_target:
@@ -262,13 +295,20 @@ class RecoveryEngine:
                     )
                     messages.extend(nvram_acts)
                     if not nvram_ok:
-                        # NVRAM failure is treated as warning if fallback loader is installed
-                        warning_note = "NVRAM update failed; fallback loader will handle boot if NVRAM is inaccessible."
+                        # NVRAM failure is non-fatal: the fallback loader can still boot Windows.
+                        # Surface it loudly as a warning, but do not fail the recovery.
+                        warning_note = "WARNING: NVRAM update failed; fallback loader will handle boot if NVRAM is inaccessible."
+                        if nvram_errs:
+                            warning_note += " Details: " + "; ".join(nvram_errs)
                         messages.append(warning_note)
-                        errors.extend(nvram_errs)
 
                 # Step 5: Post-recovery verification
-                checks = self.verify_uefi_recovery(esp_root, plan.install_fallback_bootx64)
+                checks = self.verify_uefi_recovery(
+                    esp_root,
+                    plan.install_fallback_bootx64,
+                    esp_partition=plan.esp_target,
+                    windows_partition=plan.windows_target.partition,
+                )
             else:
                 # Step 1: Set bootable/active flag on MBR if needed
                 if plan.windows_target.partition.pttype == "dos" and not plan.windows_target.partition.is_boot_flag:
@@ -280,6 +320,14 @@ class RecoveryEngine:
                         messages.append(f"Set active boot flag on {plan.windows_target.partition.device}")
                     else:
                         errors.append(f"Failed to set active flag via parted: {err}")
+
+                # NOTE: legacy MBR boot code itself is NOT repaired (would require Microsoft MBR code).
+                # If the disk's MBR/VBR was wiped, bootmgr will not chainload and a WinPE `bootrec /fixmbr`
+                # (or ms-sys) is required in addition to this tool.
+                messages.append(
+                    "Note: legacy MBR boot code is not repaired by this tool; if the disk's Master Boot "
+                    "Record was overwritten, run 'bootrec /fixmbr' from Windows recovery media or use ms-sys."
+                )
 
                 # Step 2: Deploy bootmgr and PCAT supporting assets
                 deploy_ok, actions, deploy_errs = self.deployer.deploy_legacy_boot_assets(
@@ -304,10 +352,19 @@ class RecoveryEngine:
 
                 # Step 4: Verification checks
                 checks = self.verify_legacy_recovery(esp_root or win_root, plan.windows_target.partition)
+        except _EarlyExit:
+            # Preflight aborted before touching the ESP; errors already recorded.
+            pass
         except PermissionError as pe:
             errors.append(f"Permission denied during recovery operations: {pe}. Root/sudo privileges required.")
         except Exception as ex:
             errors.append(f"Unexpected recovery error: {ex}")
+
+        # Flush written pages to disk so a reset right after recovery cannot lose the bootloader
+        try:
+            os.sync()
+        except Exception:
+            pass
 
         # Success is determined by critical files passing verification
         critical_passed = all(c.passed for c in checks if c.severity == "ERROR")
@@ -322,17 +379,46 @@ class RecoveryEngine:
             verification_checks=checks,
         )
 
-    def verify_uefi_recovery(self, esp_root: Path, check_fallback: bool = True) -> List[VerificationCheck]:
+    @staticmethod
+    def _pe_image_ok(path: Path) -> bool:
+        """Minimal PE sanity check: MZ signature and PE\\0\\0 at the e_lfanew offset."""
+        try:
+            with open(path, "rb") as f:
+                head = f.read(64)
+                if len(head) < 64 or head[:2] != b"MZ":
+                    return False
+                e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
+                f.seek(e_lfanew)
+                return f.read(4) == b"PE\x00\x00"
+        except OSError:
+            return False
+
+    def verify_uefi_recovery(
+        self,
+        esp_root: Path,
+        check_fallback: bool = True,
+        esp_partition: Optional[PartitionInfo] = None,
+        windows_partition: Optional[PartitionInfo] = None,
+    ) -> List[VerificationCheck]:
         """Runs post-recovery integrity checks on the ESP."""
         checks: List[VerificationCheck] = []
 
         bootmgfw = esp_root / "EFI" / "Microsoft" / "Boot" / "bootmgfw.efi"
-        if bootmgfw.exists() and bootmgfw.stat().st_size > 0:
+        if bootmgfw.exists() and bootmgfw.stat().st_size > 0 and self._pe_image_ok(bootmgfw):
             checks.append(
                 VerificationCheck(
                     name="Windows Boot Manager EFI Binary",
                     passed=True,
-                    details=f"Present at {bootmgfw} ({bootmgfw.stat().st_size} bytes)",
+                    details=f"Present at {bootmgfw} ({bootmgfw.stat().st_size} bytes, valid PE image)",
+                )
+            )
+        elif bootmgfw.exists():
+            checks.append(
+                VerificationCheck(
+                    name="Windows Boot Manager EFI Binary",
+                    passed=False,
+                    details=f"bootmgfw.efi exists at {bootmgfw} but is not a valid PE image",
+                    severity="ERROR",
                 )
             )
         else:
@@ -345,14 +431,45 @@ class RecoveryEngine:
                 )
             )
 
+        boot_sdi = esp_root / "EFI" / "Microsoft" / "Boot" / "boot.sdi"
+        if boot_sdi.exists() and boot_sdi.stat().st_size > 0:
+            checks.append(
+                VerificationCheck(
+                    name="boot.sdi (Windows Recovery/PE support)",
+                    passed=True,
+                    details=f"Present at {boot_sdi}",
+                    severity="INFO",
+                )
+            )
+        else:
+            checks.append(
+                VerificationCheck(
+                    name="boot.sdi (Windows Recovery/PE support)",
+                    passed=False,
+                    details="boot.sdi missing; Windows may still boot, but WinRE/WinPE boot media will fail",
+                    severity="WARNING",
+                )
+            )
+
         bcd_file = esp_root / "EFI" / "Microsoft" / "Boot" / "BCD"
         bcd_info = self.bcd.inspect_bcd(bcd_file)
-        if bcd_info["valid_hive"] and bcd_info["has_bootmgr_guid"]:
+        bcd_problems = []
+        if not bcd_info["valid_hive"]:
+            bcd_problems.append("not a valid registry hive")
+        for part, label in ((esp_partition, "ESP"), (windows_partition, "Windows partition")):
+            if not (part and part.part_uuid):
+                continue
+            guid_state = self.bcd.bcd_contains_guid(bcd_file, part.part_uuid)
+            if guid_state is False:
+                bcd_problems.append(f"{label} GUID {part.part_uuid} not found (device elements point elsewhere)")
+            # None means the partition ID is not a 128-bit GUID (e.g. MBR) — check skipped
+
+        if not bcd_problems and bcd_info["has_bootmgr_guid"]:
             checks.append(
                 VerificationCheck(
                     name="BCD Registry Hive",
                     passed=True,
-                    details=f"Valid BCD hive with Boot Manager at {bcd_file} ({bcd_info['size_bytes']} bytes)",
+                    details=f"Valid, configured BCD hive at {bcd_file} ({bcd_info['size_bytes']} bytes)",
                 )
             )
         else:
@@ -360,7 +477,7 @@ class RecoveryEngine:
                 VerificationCheck(
                     name="BCD Registry Hive",
                     passed=False,
-                    details="BCD hive is missing, corrupt, or missing Boot Manager entries in EFI/Microsoft/Boot/",
+                    details="BCD hive failed verification: " + "; ".join(bcd_problems or ["missing BootManager entries"]),
                     severity="ERROR",
                 )
             )

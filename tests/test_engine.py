@@ -1,6 +1,16 @@
+import struct
 import tempfile
 import unittest
 from pathlib import Path
+
+
+def _minimal_pe() -> bytes:
+    """Smallest byte string that satisfies an MZ/PE signature sanity check."""
+    image = bytearray(512)
+    image[0:2] = b"MZ"
+    struct.pack_into("<I", image, 0x3C, 0x80)
+    image[0x80:0x84] = b"PE\x00\x00"
+    return bytes(image)
 
 from redivivus.bcd import BcdManager
 from redivivus.deployer import BootDeployer
@@ -38,8 +48,8 @@ class TestEngine(unittest.TestCase):
         pcat_dir.mkdir(parents=True)
         config_dir.mkdir(parents=True)
 
-        (efi_dir / "bootmgfw.efi").write_bytes(b"PE_BOOTMGFW_DATA")
-        (efi_dir / "bootmgr.efi").write_bytes(b"PE_BOOTMGR_DATA")
+        (efi_dir / "bootmgfw.efi").write_bytes(_minimal_pe())
+        (efi_dir / "bootmgr.efi").write_bytes(_minimal_pe())
         (efi_dir / "boot.sdi").write_bytes(b"SDI_DATA")
         (pcat_dir / "bootmgr").write_bytes(b"PCAT_BOOTMGR")
         (pcat_dir / "boot.sdi").write_bytes(b"SDI_DATA")
@@ -295,7 +305,7 @@ class TestEngine(unittest.TestCase):
             cfg_dir.mkdir(parents=True)
             efi_dir.mkdir(parents=True)
 
-            (efi_dir / "bootmgfw.efi").write_bytes(b"PE_BOOTMGFW")
+            (efi_dir / "bootmgfw.efi").write_bytes(_minimal_pe())
             from redivivus.templates.bcd_data import get_uefi_bcd_template
             (cfg_dir / "bcd-template").write_bytes(get_uefi_bcd_template())
 
