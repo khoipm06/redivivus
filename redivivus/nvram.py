@@ -2,9 +2,10 @@
 UEFI NVRAM boot manager: inspects, creates, and reorders UEFI boot entries via efibootmgr.
 """
 
+import re
 import subprocess
 from pathlib import Path
-from typing import Dict, List, Optional, Tuple, Any
+from typing import List, Optional, Tuple
 
 from redivivus.models import EfiBootEntry, PartitionInfo
 from redivivus.scanner import SystemScanner
@@ -28,12 +29,29 @@ class NvramManager:
                 stderr=subprocess.PIPE,
                 text=True,
                 check=False,
+                timeout=60,
             )
             return p.returncode, p.stdout, p.stderr
+        except subprocess.TimeoutExpired:
+            return 124, "", f"Command timed out: {' '.join(cmd)}"
         except FileNotFoundError:
             return 127, "", f"Command not found: {cmd[0]}"
         except Exception as ex:
             return 1, "", str(ex)
+
+    _GPT_GUID_RE = re.compile(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+    )
+
+    @classmethod
+    def _gpt_guid_key(cls, value: Optional[str]) -> str:
+        """Normalize a 128-bit GPT GUID for comparison; returns '' for non-GUID ids (e.g. MBR)."""
+        if not value:
+            return ""
+        cleaned = str(value).strip().strip("{}").lower()
+        if cls._GPT_GUID_RE.fullmatch(cleaned):
+            return cleaned
+        return ""
 
     def get_entries(self) -> Tuple[List[EfiBootEntry], List[str]]:
         """Reads current EFI boot entries and boot order."""
@@ -42,12 +60,37 @@ class NvramManager:
             return [], []
         return SystemScanner.parse_efibootmgr_output(stdout)
 
-    def find_windows_entry(self, entries: List[EfiBootEntry]) -> Optional[EfiBootEntry]:
-        """Finds any existing Windows Boot Manager entry in NVRAM."""
+    def find_windows_entry(
+        self,
+        entries: List[EfiBootEntry],
+        part_uuid: Optional[str] = None,
+    ) -> Optional[EfiBootEntry]:
+        """
+        Find the Windows Boot Manager entry, preferring entries that point at the
+        target ESP's partition GUID.
+
+        Matching rules:
+        - If the target ESP's PARTUUID is known and an entry has a parsed HD() partition
+          GUID, only an exact GUID match qualifies as "the" Windows entry for this ESP.
+          Label matches pointing at a different partition (stale entry for a deleted or
+          replaced disk) are deliberately ignored so a correct entry gets created.
+        - Entries without a parseable GUID fall back to the label/path heuristic
+          (legacy firmware output formats).
+        """
+        target_key = self._gpt_guid_key(part_uuid)
+        fallback: Optional[EfiBootEntry] = None
         for entry in entries:
-            if entry.is_windows_manager():
-                return entry
-        return None
+            if not entry.is_windows_manager():
+                continue
+            entry_key = self._gpt_guid_key(entry.partition_guid)
+            if target_key and entry_key:
+                if entry_key == target_key:
+                    return entry
+                # Stale/elsewhere entry: do not hijack it for this ESP
+                continue
+            if fallback is None:
+                fallback = entry
+        return fallback
 
     def create_or_update_windows_entry(
         self,
@@ -65,10 +108,25 @@ class NvramManager:
         errors: List[str] = []
 
         entries, current_order = self.get_entries()
-        existing_win = self.find_windows_entry(entries)
+        target_part_uuid = getattr(esp_partition, "part_uuid", None)
+        existing_win = self.find_windows_entry(entries, part_uuid=target_part_uuid)
 
         target_disk = esp_partition.disk
         target_part_num = esp_partition.part_num
+
+        if existing_win is None:
+            target_key = self._gpt_guid_key(target_part_uuid)
+            stale = [
+                e for e in entries
+                if e.is_windows_manager()
+                and self._gpt_guid_key(e.partition_guid)
+                and self._gpt_guid_key(e.partition_guid) != target_key
+            ] if target_key else []
+            if stale:
+                actions.append(
+                    "Ignoring stale Windows boot entry/entries pointing at a different partition "
+                    f"({', '.join('Boot' + e.boot_num for e in stale)}); creating one for this ESP."
+                )
 
         if existing_win:
             boot_num = existing_win.boot_num
@@ -118,22 +176,37 @@ class NvramManager:
 
             # Re-read entries to verify creation
             updated_entries, updated_order = self.get_entries()
-            new_win = self.find_windows_entry(updated_entries)
-            if new_win:
-                actions.append(f"Successfully verified created entry Boot{new_win.boot_num}")
-                if set_first:
-                    if updated_order and updated_order[0] != new_win.boot_num:
-                        new_order = [new_win.boot_num] + [x for x in updated_order if x != new_win.boot_num]
-                        order_cmd = ["efibootmgr", "-o", ",".join(new_order)]
-                        actions.append(f"Set boot order (Windows first): {' '.join(order_cmd)}")
-                        self._run_cmd(order_cmd)
-                else:
-                    # Linux efibootmgr -c automatically inserts new entry at index 0.
-                    # When set_first is False, restore initial boot order with new entry appended at the end.
-                    if current_order and (updated_order and updated_order[0] == new_win.boot_num):
-                        new_order = [x for x in current_order if x != new_win.boot_num] + [new_win.boot_num]
-                        order_cmd = ["efibootmgr", "-o", ",".join(new_order)]
-                        actions.append(f"Preserve boot order (Linux first, Windows appended): {' '.join(order_cmd)}")
-                        self._run_cmd(order_cmd)
+            new_win = self.find_windows_entry(updated_entries, part_uuid=target_part_uuid)
+            if new_win is None:
+                errors.append(
+                    "efibootmgr reported success but the new Windows entry was not found on re-read; "
+                    "check firmware settings and boot order manually."
+                )
+                return False, actions, errors
+
+            actions.append(f"Successfully verified created entry Boot{new_win.boot_num}")
+            if set_first:
+                if updated_order and updated_order[0] != new_win.boot_num:
+                    new_order = [new_win.boot_num] + [x for x in updated_order if x != new_win.boot_num]
+                    order_cmd = ["efibootmgr", "-o", ",".join(new_order)]
+                    actions.append(f"Set boot order (Windows first): {' '.join(order_cmd)}")
+                    ret, _, stderr = self._run_cmd(order_cmd)
+                    if ret != 0:
+                        errors.append(f"Failed to set boot order: {stderr.strip()}")
+            else:
+                # Linux efibootmgr -c automatically inserts new entry at index 0.
+                # When set_first is False, restore initial boot order with new entry appended at the end.
+                if current_order and (updated_order and updated_order[0] == new_win.boot_num):
+                    new_order = [x for x in current_order if x != new_win.boot_num] + [new_win.boot_num]
+                    order_cmd = ["efibootmgr", "-o", ",".join(new_order)]
+                    actions.append(f"Preserve boot order (Linux first, Windows appended): {' '.join(order_cmd)}")
+                    ret, _, stderr = self._run_cmd(order_cmd)
+                    if ret != 0:
+                        errors.append(f"Failed to set boot order: {stderr.strip()}")
+                    actions.append(
+                        "Note: Windows Boot Manager is at the end of the firmware boot order. "
+                        "If your firmware boots straight to Linux, select Windows once from the "
+                        "firmware boot menu or re-run with --set-first."
+                    )
 
         return len(errors) == 0, actions, errors
