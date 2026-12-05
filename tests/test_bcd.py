@@ -283,10 +283,6 @@ class TestBcd(unittest.TestCase):
             tmppath = Path(tmpdir)
             target = tmppath / "BCD"
 
-            # Deploy base hive
-            self.mgr.deploy_bcd(target, boot_mode=BootMode.UEFI)
-
-            # Reconfigure directly with configure_bcd
             win = PartitionInfo(
                 device="/dev/sda2",
                 disk="/dev/sda",
@@ -296,6 +292,11 @@ class TestBcd(unittest.TestCase):
                 disk_guid="88888888-8888-8888-8888-888888888888",
                 pttype="gpt",
             )
+
+            # Deploy base hive (device elements are derived from the Windows partition)
+            self.mgr.deploy_bcd(target, boot_mode=BootMode.UEFI, windows_partition=win)
+
+            # Reconfigure directly with configure_bcd
             ok = self.mgr.configure_bcd(
                 target_path=target,
                 boot_mode=BootMode.UEFI,
@@ -303,7 +304,7 @@ class TestBcd(unittest.TestCase):
                 description="Reconfigured System",
                 timeout=20,
             )
-            self.assertTrue(ok)
+            self.assertTrue(ok, self.mgr.last_error)
 
             if shutil.which("hivexml"):
                 p = subprocess.run(["hivexml", str(target)], stdout=subprocess.PIPE, text=True)
@@ -319,12 +320,33 @@ class TestBcd(unittest.TestCase):
     def test_deploy_from_source_template(self):
         with tempfile.TemporaryDirectory() as tmpdir:
             tmppath = Path(tmpdir)
+            esp = PartitionInfo(
+                device="/dev/sda1",
+                disk="/dev/sda",
+                part_num=1,
+                fstype="vfat",
+                part_uuid="aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
+                disk_guid="a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+                pttype="gpt",
+            )
+            win = PartitionInfo(
+                device="/dev/sda2",
+                disk="/dev/sda",
+                part_num=2,
+                fstype="ntfs",
+                part_uuid="550e8400-e29b-41d4-a716-446655440000",
+                disk_guid="a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+                pttype="gpt",
+            )
             src = tmppath / "src_bcd"
-            self.mgr.deploy_bcd(src, boot_mode=BootMode.UEFI)
+            self.mgr.deploy_bcd(src, boot_mode=BootMode.UEFI, windows_partition=win, esp_partition=esp)
 
             dest = tmppath / "dest_bcd"
-            ok = self.mgr.deploy_bcd(dest, source_template=src, boot_mode=BootMode.UEFI)
-            self.assertTrue(ok)
+            ok = self.mgr.deploy_bcd(
+                dest, source_template=src, boot_mode=BootMode.UEFI,
+                windows_partition=win, esp_partition=esp,
+            )
+            self.assertTrue(ok, self.mgr.last_error)
             self.assertTrue(self.mgr.is_valid_hive(dest))
 
 
@@ -377,6 +399,65 @@ class TestBcd(unittest.TestCase):
                 + b"\x00" * 56
             )
             self.assertEqual(content.count(placeholder), 0)
+
+            if shutil.which("hivexml"):
+                p = subprocess.run(["hivexml", str(target)], stdout=subprocess.PIPE, text=True)
+                self.assertEqual(p.returncode, 0)
+                root = ET.fromstring(p.stdout)
+                bootmgr_node = root.find(f".//node[@name='{BcdManager.BOOTMGR_GUID}']/node[@name='Elements']")
+                bm_dev = base64.b64decode(
+                    {el.get("name"): el for el in bootmgr_node.findall("./node")}["11000001"]
+                    .find("./value").attrib.get("value")
+                )
+                self.assertEqual(bm_dev[0x20:0x30], esp_guid_le)
+                loader_node = root.find(f".//node[@name='{BcdManager.WINDOWS_LOADER_GUID}']/node[@name='Elements']")
+                ld_dev = base64.b64decode(
+                    {el.get("name"): el for el in loader_node.findall("./node")}["11000001"]
+                    .find("./value").attrib.get("value")
+                )
+                self.assertEqual(ld_dev[0x20:0x30], win_guid_le)
+
+    def test_deploy_pcat_bcd_binary_patch_fallback(self):
+        """Verify PCAT binary template patch fallback when hivexsh is unavailable."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            target = Path(tmpdir) / "Boot" / "BCD"
+            win = PartitionInfo(
+                device="/dev/sda1",
+                disk="/dev/sda",
+                part_num=1,
+                fstype="ntfs",
+                partition_offset=1048576,
+                disk_signature=0xdeadbeef,
+                pttype="dos",
+            )
+
+            with patch("shutil.which", return_value=None):
+                ok = self.mgr.deploy_bcd(
+                    target_path=target,
+                    boot_mode=BootMode.BIOS,
+                    windows_partition=win,
+                )
+                self.assertTrue(ok, self.mgr.last_error)
+
+            content = target.read_bytes()
+            elem = self.mgr.construct_partition_device_element(
+                partition_offset=1048576, disk_signature=0xdeadbeef, is_gpt=False,
+            )
+            # Every device element of the PCAT template points at the Windows partition
+            self.assertEqual(content.count(elem), 5)
+            self.assertEqual(content.count(self.mgr._device_placeholder(0x05)), 0)
+
+            if shutil.which("hivexml"):
+                p = subprocess.run(["hivexml", str(target)], stdout=subprocess.PIPE, text=True)
+                self.assertEqual(p.returncode, 0)
+                root = ET.fromstring(p.stdout)
+                loader_node = root.find(f".//node[@name='{BcdManager.WINDOWS_LOADER_GUID}']/node[@name='Elements']")
+                ld_elems = {el.get("name"): el for el in loader_node.findall("./node")}
+                dev = base64.b64decode(ld_elems["11000001"].find("./value").attrib.get("value"))
+                self.assertEqual(struct.unpack_from("<Q", dev, 0x20)[0], 1048576)
+                self.assertEqual(struct.unpack_from("<I", dev, 0x38)[0], 0xdeadbeef)
 
 
 if __name__ == "__main__":

@@ -212,7 +212,8 @@ class BcdManager:
     ) -> bool:
         """
         Customizes BCD entries.
-        Uses hivexsh to synthesize a complete BCD hive with bootmgr and Windows OS Loader.
+        Uses hivexsh to synthesize a complete BCD hive with bootmgr and Windows OS Loader;
+        without hivexsh it falls back to in-place binary patching of the bundled template.
         """
         self.last_error = None
         target_path = Path(target_path)
@@ -227,7 +228,9 @@ class BcdManager:
                 timeout=timeout,
             )
 
-        # Fallback: in-place binary template patch when hivexsh is unavailable
+        # Fallback: in-place binary template patch when hivexsh is unavailable.
+        # Both fallbacks fail loudly (self.last_error) whenever they cannot produce
+        # a fully configured hive; they never return success for a half-configured one.
         if boot_mode == BootMode.UEFI:
             return self._patch_uefi_template_binary(
                 target_path=target_path,
@@ -235,11 +238,29 @@ class BcdManager:
                 esp_partition=esp_partition,
             )
 
-        self.last_error = (
-            "hivexsh is not installed; cannot configure the PCAT/BIOS BCD hive. "
-            "Install it (e.g. 'apt install libhivex-bin' / 'dnf install hivex') and retry."
+        return self._patch_pcat_template_binary(
+            target_path=target_path,
+            windows_partition=windows_partition,
+            esp_partition=esp_partition,
         )
-        return False
+
+    @staticmethod
+    def _device_placeholder(device_type: int) -> bytes:
+        """88-byte zeroed partition device element of the given BCD device type."""
+        return (
+            b"\x00" * 16
+            + device_type.to_bytes(4, "little")
+            + b"\x00" * 4
+            + b"\x48\x00\x00\x00"
+            + b"\x00" * 60
+        )
+
+    def _hive_has_boot_objects(self, content: bytes) -> bool:
+        """True when the raw hive contains the boot manager and Windows loader objects."""
+        for guid in (self.BOOTMGR_GUID, self.WINDOWS_LOADER_GUID):
+            if guid.encode("ascii") not in content and guid.encode("utf-16le") not in content:
+                return False
+        return True
 
     def _patch_uefi_template_binary(
         self,
@@ -248,8 +269,15 @@ class BcdManager:
         esp_partition: Optional[PartitionInfo] = None,
     ) -> bool:
         """In-place binary replacement of null 88-byte partition device elements in canonical UEFI template."""
+        # Mirror _configure_with_hivex: when only one partition is known, the other
+        # device element is derived from it instead of being left zeroed.
+        esp_partition = esp_partition or windows_partition
+        windows_partition = windows_partition or esp_partition
         if not (windows_partition and esp_partition):
-            self.last_error = "Binary BCD patch requires both the Windows and ESP partition info (device elements cannot be zero)."
+            self.last_error = (
+                "Binary BCD patch requires the Windows or ESP partition info "
+                "(device elements cannot be left zero)."
+            )
             return False
         have_guids = (
             esp_partition.part_uuid
@@ -268,12 +296,10 @@ class BcdManager:
             return False
         try:
             content = bytearray(target_path.read_bytes())
-            placeholder = (
-                b"\x00" * 16
-                + b"\x06\x00\x00\x00\x00\x00\x00\x00\x48\x00\x00\x00\x00\x00\x00\x00"
-                + b"\x00" * 56
-            )
+            placeholder = self._device_placeholder(0x06)
             count = content.count(placeholder)
+            if count == 0:
+                return self._accept_configured_hive(content, (esp_partition, windows_partition))
             if count != 3:
                 self.last_error = (
                     f"BCD template placeholder mismatch (expected 3 unconfigured device elements, "
@@ -283,17 +309,17 @@ class BcdManager:
                 return False
 
             esp_elem = self.construct_partition_device_element(
-                part_uuid=esp_partition.part_uuid if esp_partition else None,
-                disk_guid=esp_partition.disk_guid if esp_partition else None,
-                partition_offset=getattr(esp_partition, "partition_offset", 0) if esp_partition else 0,
-                disk_signature=getattr(esp_partition, "disk_signature", 0) if esp_partition else 0,
+                part_uuid=esp_partition.part_uuid,
+                disk_guid=esp_partition.disk_guid,
+                partition_offset=getattr(esp_partition, "partition_offset", 0),
+                disk_signature=getattr(esp_partition, "disk_signature", 0),
                 is_gpt=True,
             )
             win_elem = self.construct_partition_device_element(
-                part_uuid=windows_partition.part_uuid if windows_partition else None,
-                disk_guid=windows_partition.disk_guid if windows_partition else None,
-                partition_offset=getattr(windows_partition, "partition_offset", 0) if windows_partition else 0,
-                disk_signature=getattr(windows_partition, "disk_signature", 0) if windows_partition else 0,
+                part_uuid=windows_partition.part_uuid,
+                disk_guid=windows_partition.disk_guid,
+                partition_offset=getattr(windows_partition, "partition_offset", 0),
+                disk_signature=getattr(windows_partition, "disk_signature", 0),
                 is_gpt=True,
             )
 
@@ -306,11 +332,85 @@ class BcdManager:
             pos3 = content.find(placeholder, pos2 + 88)
             content[pos3 : pos3 + 88] = win_elem
 
+            if content.count(placeholder) != 0:
+                self.last_error = "Binary BCD patch left unconfigured device elements behind."
+                return False
+
             target_path.write_bytes(bytes(content))
             return self.is_valid_hive(target_path)
         except Exception as ex:
             self.last_error = f"Binary BCD patch failed: {ex}"
             return False
+
+    def _patch_pcat_template_binary(
+        self,
+        target_path: Path,
+        windows_partition: Optional[PartitionInfo] = None,
+        esp_partition: Optional[PartitionInfo] = None,
+    ) -> bool:
+        """In-place binary replacement of null MBR device elements in the canonical PCAT template."""
+        windows_partition = windows_partition or esp_partition
+        if not windows_partition:
+            self.last_error = (
+                "Binary PCAT BCD patch requires the Windows partition info "
+                "(MBR start offset and disk signature); install hivex (hivexsh) "
+                "to configure the BCD properly."
+            )
+            return False
+        partition_offset = getattr(windows_partition, "partition_offset", None)
+        disk_signature = getattr(windows_partition, "disk_signature", None)
+        if not partition_offset or not disk_signature:
+            self.last_error = (
+                "Binary PCAT BCD patch requires the MBR partition start offset and disk signature of "
+                f"{windows_partition.device}; install hivex (hivexsh) to configure the BCD properly."
+            )
+            return False
+        if not target_path.exists():
+            self.last_error = f"BCD target {target_path} does not exist for in-place patching"
+            return False
+        try:
+            content = bytearray(target_path.read_bytes())
+            placeholder = self._device_placeholder(0x05)
+            count = content.count(placeholder)
+            if count == 0:
+                return self._accept_configured_hive(content, ())
+            elem = self.construct_partition_device_element(
+                partition_offset=partition_offset,
+                disk_signature=disk_signature,
+                is_gpt=False,
+            )
+            # Every device element of the PCAT template addresses the Windows partition
+            # (boot manager, Windows loader and legacy loader share one MBR disk).
+            content = content.replace(placeholder, elem)
+            target_path.write_bytes(bytes(content))
+            return self.is_valid_hive(target_path)
+        except Exception as ex:
+            self.last_error = f"Binary PCAT BCD patch failed: {ex}"
+            return False
+
+    def _accept_configured_hive(self, content: bytes, partitions: Tuple[PartitionInfo, ...]) -> bool:
+        """Accept an already configured hive (no placeholders left) only when it is usable.
+
+        A source hive that is already configured cannot be re-pointed without hivexsh,
+        so it is accepted only when it still references the requested partitions.
+        """
+        if not self._hive_has_boot_objects(content):
+            self.last_error = (
+                "BCD template has no unconfigured device elements and does not contain the boot "
+                "manager objects; install hivex (hivexsh) to configure the BCD properly."
+            )
+            return False
+        for part in partitions:
+            if not part or not part.part_uuid:
+                continue
+            needle = uuid.UUID(str(part.part_uuid).strip("{}")).bytes_le
+            if needle not in content:
+                self.last_error = (
+                    f"BCD template is already configured for a different layout and does not "
+                    f"reference partition {part.part_uuid}; reconfiguration requires hivex (hivexsh)."
+                )
+                return False
+        return True
 
     def _configure_with_hivex(
         self,
