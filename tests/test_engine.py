@@ -100,6 +100,9 @@ class TestEngine(unittest.TestCase):
                 part_num=2,
                 fstype="ntfs",
                 role=PartitionRole.WINDOWS_OS,
+                part_uuid="550e8400-e29b-41d4-a716-446655440000",
+                disk_guid="a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+                pttype="gpt",
             )
             esp_part = PartitionInfo(
                 device="/dev/sda1",
@@ -109,6 +112,9 @@ class TestEngine(unittest.TestCase):
                 mount_point=str(esp_root),
                 is_mounted=True,
                 role=PartitionRole.ESP,
+                part_uuid="c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                disk_guid="a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d",
+                pttype="gpt",
             )
             win = WindowsInstallation(partition=win_part, product_name="Windows 11")
 
@@ -276,8 +282,16 @@ class TestEngine(unittest.TestCase):
             esp_root = Path(tmp_esp)
             self._setup_mock_windows(win_root)
 
-            win_part = PartitionInfo(device="/dev/sda2", disk="/dev/sda", part_num=2, fstype="ntfs")
-            esp_part = PartitionInfo(device="/dev/sda1", disk="/dev/sda", part_num=1, fstype="vfat")
+            win_part = PartitionInfo(
+                device="/dev/sda2", disk="/dev/sda", part_num=2, fstype="ntfs",
+                part_uuid="550e8400-e29b-41d4-a716-446655440000",
+                disk_guid="a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d", pttype="gpt",
+            )
+            esp_part = PartitionInfo(
+                device="/dev/sda1", disk="/dev/sda", part_num=1, fstype="vfat",
+                part_uuid="c12a7328-f81f-11d2-ba4b-00a0c93ec93b",
+                disk_guid="a1b2c3d4-e5f6-7a8b-9c0d-1e2f3a4b5c6d", pttype="gpt",
+            )
             win = WindowsInstallation(partition=win_part)
 
             plan = self.engine.build_plan(

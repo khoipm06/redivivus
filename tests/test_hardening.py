@@ -270,7 +270,17 @@ class TestEngineFailureModes(unittest.TestCase):
             engine = self._engine()
             engine.bcd = BcdManager(run_cmd_fn=lambda *a, **k: (1, "", "boom"))
             engine.bcd.last_error = "boom"
-            win, esp = self._win_esp(Path(tmp_win))
+            # Partitions without GPT UUIDs: with hivexsh the injected run_cmd_fn fails
+            # the hive script; without hivexsh the binary patcher refuses to fabricate
+            # zeroed device elements. Both ways BCD configuration must fail loudly.
+            win, esp = WindowsInstallation(
+                partition=PartitionInfo(
+                    device="/dev/sda2", disk="/dev/sda", part_num=2, fstype="ntfs", pttype="gpt",
+                ),
+                product_name="Windows 11",
+            ), PartitionInfo(
+                device="/dev/sda1", disk="/dev/sda", part_num=1, fstype="vfat", pttype="gpt",
+            )
             result = engine.execute_recovery(self._plan(engine, win, esp), win_root=win_root, esp_root=esp_root)
             self.assertFalse(result.success)
             self.assertTrue(any("BCD" in e for e in result.errors))
