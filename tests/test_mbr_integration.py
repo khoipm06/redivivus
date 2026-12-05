@@ -145,6 +145,126 @@ class TestMbrInBiosRecovery(unittest.TestCase):
             self.assertFalse((win_root / "bootmgr").exists())
             self.assertEqual([], [c for c in ran_cmds if c and c[0] == "parted"])
 
+    def test_active_flag_is_set_before_the_loader_is_written(self):
+        """parted marks the Windows partition active; the written loader must chainload it."""
+        import struct
+
+        from redivivus.engine import RecoveryEngine
+        from redivivus.nvram import NvramManager
+
+        class _StubBcd(BcdManager):
+            def deploy_bcd(self, target_path=None, **kwargs):
+                Path(target_path).write_bytes(b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le") + b"\x00" * 4096)
+                return True
+
+        def sector_with_foreign_active_partition():
+            # Entry 1 (Linux-like, active) and entry 2 (NTFS Windows, inactive), blank code.
+            sector = bytearray(b"\x00" * 0x1B8)
+            sector += b"\x34\x12\x87\x56" + b"\x00\x00"
+            e1 = bytearray(16); e1[0] = 0x80; e1[4] = 0x83
+            e2 = bytearray(16); e2[0] = 0x00; e2[4] = 0x07
+            struct.pack_into("<I", e1, 8, 2048); struct.pack_into("<I", e1, 12, 2048)
+            struct.pack_into("<I", e2, 8, 4096); struct.pack_into("<I", e2, 12, 2048)
+            sector += e1 + e2 + b"\x00" * 32
+            sector += b"\x55\xaa"
+            return bytes(sector)
+
+        def fake_parted(cmd):
+            # parted -s <disk> set <N> boot on: only the Nth entry keeps the active flag
+            part_num = int(cmd[cmd.index("boot") - 1])
+            data = bytearray(disk_img.read_bytes())
+            for i in range(4):
+                entry = 0x1BE + i * 16
+                data[entry] = 0x80 if i == part_num - 1 else 0x00
+            disk_img.write_bytes(bytes(data))
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win_root = Path(tmp) / "win"
+            (win_root / "Windows" / "Boot" / "PCAT").mkdir(parents=True)
+            (win_root / "Windows" / "Boot" / "PCAT" / "bootmgr").write_bytes(b"BOOTMGR" * 300)
+
+            disk_img = Path(tmp) / "disk.img"
+            disk_img.write_bytes(sector_with_foreign_active_partition())
+
+            part = PartitionInfo(
+                device=str(disk_img) + "p2", disk=str(disk_img), part_num=2, fstype="ntfs",
+                pttype="dos", is_boot_flag=False, role=PartitionRole.WINDOWS_OS,
+                mount_point=str(win_root), is_mounted=True,
+            )
+            win = WindowsInstallation(partition=part, product_name="Windows 11")
+
+            engine = RecoveryEngine(
+                bcd_manager=_StubBcd(),
+                nvram_manager=NvramManager(run_cmd_fn=lambda cmd: (0, "", "")),
+            )
+            engine.deployer._run_cmd = fake_parted
+
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS)
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertTrue(result.success, result.errors)
+            written = disk_img.read_bytes()
+            self.assertTrue(written.startswith(MBR_CODE))
+            self.assertEqual(written[0x1BE], 0x00, "the foreign active entry was cleared")
+            self.assertEqual(written[0x1BE + 16], 0x80, "the Windows partition is now the active one")
+            self.assertTrue(any("active boot flag" in m for m in result.messages))
+
+    def test_flag_failure_aborts_before_writing_the_loader(self):
+        """If parted cannot take the flag, nothing is written: the loader would boot the wrong partition."""
+        import struct
+
+        from redivivus.engine import RecoveryEngine
+        from redivivus.nvram import NvramManager
+
+        class _StubBcd(BcdManager):
+            def deploy_bcd(self, target_path=None, **kwargs):
+                Path(target_path).write_bytes(b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le") + b"\x00" * 4096)
+                return True
+
+        def sector_with_foreign_active_partition():
+            # Entry 1 (Linux-like) is active, entry 2 (Windows NTFS) is not; blank boot code.
+            sector = bytearray(b"\x00" * 0x1B8)
+            sector += b"\x34\x12\x87\x56" + b"\x00\x00"
+            e1 = bytearray(16); e1[0] = 0x80; e1[4] = 0x83
+            e2 = bytearray(16); e2[0] = 0x00; e2[4] = 0x07
+            struct.pack_into("<I", e1, 8, 2048); struct.pack_into("<I", e1, 12, 2048)
+            struct.pack_into("<I", e2, 8, 4096); struct.pack_into("<I", e2, 12, 2048)
+            sector += e1 + e2 + b"\x00" * 32
+            sector += b"\x55\xaa"
+            return bytes(sector)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win_root = Path(tmp) / "win"
+            (win_root / "Windows" / "Boot" / "PCAT").mkdir(parents=True)
+            (win_root / "Windows" / "Boot" / "PCAT" / "bootmgr").write_bytes(b"BOOTMGR" * 300)
+
+            disk_img = Path(tmp) / "disk.img"
+            original = sector_with_foreign_active_partition()
+            disk_img.write_bytes(original)
+
+            part = PartitionInfo(
+                device=str(disk_img) + "p2", disk=str(disk_img), part_num=2, fstype="ntfs",
+                pttype="dos", is_boot_flag=False, role=PartitionRole.WINDOWS_OS,
+                mount_point=str(win_root), is_mounted=True,
+            )
+            win = WindowsInstallation(partition=part, product_name="Windows 11")
+
+            engine = RecoveryEngine(
+                bcd_manager=_StubBcd(),
+                nvram_manager=NvramManager(run_cmd_fn=lambda cmd: (0, "", "")),
+            )
+            engine.deployer._run_cmd = lambda cmd: (1, "", "no such partition")
+            engine.mbr = MbrRepairer(backup_dir=str(Path(tmp) / "backups"))
+
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS)
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertFalse(result.success)
+            self.assertEqual(disk_img.read_bytes(), original)
+            self.assertFalse((win_root / "bootmgr").exists())
+            self.assertTrue(any("active boot flag" in e for e in result.errors))
+
     def test_gpt_disk_gets_no_mbr_action(self):
         from redivivus.engine import RecoveryEngine
         from redivivus.models import BootMode

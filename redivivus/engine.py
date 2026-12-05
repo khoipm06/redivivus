@@ -19,7 +19,7 @@ from redivivus.models import (
     VerificationCheck,
     WindowsInstallation,
 )
-from redivivus.mbr import MbrRepairer
+from redivivus.mbr import MbrRepairer, active_primary_entries, assess_mbr
 from redivivus.verify import verify_legacy_recovery, verify_uefi_recovery
 from redivivus.nvram import NvramManager
 
@@ -132,30 +132,36 @@ class RecoveryEngine:
                 )
 
         else:
-            # 1. Active boot flag on partition (MBR practice)
-            disk = windows.partition.disk
-            part_num = windows.partition.part_num
-            if windows.partition.pttype == "dos" and not windows.partition.is_boot_flag:
-                actions.append(
-                    ActionItem(
-                        category="MBR",
-                        description=f"Set bootable/active flag on MBR partition {windows.partition.device}",
-                        command=f"parted -s {disk} set {part_num} boot on",
+            # 1. Make the firmware chain reach the Windows partition (BIOS/MBR disks only).
+            # The loader chainloads whichever primary entry carries the active flag, so the
+            # Windows partition is marked active before any code is written.
+            if windows.partition.pttype == "dos" and fix_mbr:
+                if windows.partition.part_num <= 4:
+                    actions.append(
+                        ActionItem(
+                            category="MBR",
+                            description=(
+                                f"Repair the MBR boot code on {windows.partition.disk} when the disk "
+                                f"cannot boot (missing 0x55AA signature or blank code): the Windows "
+                                f"partition {windows.partition.part_num} is marked active first, then "
+                                f"the loader is written and verified. Third-party boot code is "
+                                f"preserved unless --force-mbr."
+                            ),
+                            target_path=windows.partition.disk,
+                        )
                     )
-                )
-
-            # 1b. Repair MBR boot code (BIOS / MBR-partitioned disks only)
-            if fix_mbr and windows.partition.pttype == "dos":
-                actions.append(
-                    ActionItem(
-                        category="MBR",
-                        description=(
-                            f"Write MBR boot code to {disk} (preserves disk signature and partition table; "
-                            "skipped when a foreign boot loader such as GRUB is present, unless --force-mbr)"
-                        ),
-                        target_path=disk,
+                else:
+                    actions.append(
+                        ActionItem(
+                            category="MBR",
+                            description=(
+                                f"Skipped: {windows.partition.device} is a logical partition (number "
+                                f"{windows.partition.part_num}); MBR boot code can only chainload a "
+                                f"primary partition (1-4)."
+                            ),
+                            target_path=windows.partition.disk,
+                        )
                     )
-                )
 
             # 2. Deploy bootmgr to root
             actions.append(
@@ -199,6 +205,25 @@ class RecoveryEngine:
             fix_mbr=fix_mbr,
             force_mbr=force_mbr,
         )
+
+    def _set_active_flag(self, disk: str, part_num: int) -> Tuple[bool, str, str]:
+        """Mark one primary partition active and confirm the disk now reflects that."""
+        cmd = ["parted", "-s", disk, "set", str(part_num), "boot", "on"]
+        ret, out, err = self.deployer._run_cmd(cmd)
+        if ret != 0:
+            detail = (err or out or "").strip() or f"exit code {ret}"
+            return False, "", f"Failed to set the active boot flag on partition {part_num} of {disk}: {detail}"
+        try:
+            sector = self.mbr.read_sector(disk)
+        except OSError as ex:
+            return False, "", f"Could not re-read the MBR of {disk} after setting the active flag: {ex}"
+        if active_primary_entries(sector) != [part_num]:
+            return False, "", (
+                f"Partition {part_num} of {disk} did not become the only active partition "
+                f"(active: {active_primary_entries(sector)}); refusing to write a loader that "
+                f"would chainload the wrong partition"
+            )
+        return True, f"Set the active boot flag on partition {part_num} of {disk}", ""
 
     def execute_recovery(
         self,
@@ -333,32 +358,68 @@ class RecoveryEngine:
             else:
                 disk = plan.windows_target.partition.disk
                 is_mbr_disk = plan.windows_target.partition.pttype == "dos"
+                win_part_num = plan.windows_target.partition.part_num
 
-                # Step 1: Repair the MBR boot code first — an MBR failure aborts
-                # before any other on-disk changes are made (same policy as the
-                # UEFI pre-flight backup).
+                # Step 1: repair the MBR boot code. A failure aborts before any other
+                # on-disk change (same policy as the UEFI pre-flight backup).
                 if is_mbr_disk and getattr(plan, "fix_mbr", True):
-                    mbr_ok, mbr_acts, mbr_errs = self.mbr.install(
-                        disk=disk,
-                        pttype=plan.windows_target.partition.pttype,
-                        force=plan.force_mbr,
-                        backup=plan.backup_esp,
-                        backup_dir=plan.backup_dir,
-                    )
-                    messages.extend(mbr_acts)
-                    if not mbr_ok:
-                        errors.extend(mbr_errs)
-                        raise _EarlyExit
-
-                # Step 2: Set bootable/active flag on MBR if needed
-                if is_mbr_disk and not plan.windows_target.partition.is_boot_flag:
-                    pnum = plan.windows_target.partition.part_num
-                    cmd = ["parted", "-s", disk, "set", str(pnum), "boot", "on"]
-                    ret, out, err = self.deployer._run_cmd(cmd)
-                    if ret == 0:
-                        messages.append(f"Set active boot flag on {plan.windows_target.partition.device}")
+                    if win_part_num > 4:
+                        messages.append(
+                            f"Skipping MBR repair: {plan.windows_target.partition.device} is a logical "
+                            f"partition (number {win_part_num}); MBR boot code can only chainload a "
+                            f"primary partition (1-4)."
+                        )
                     else:
-                        errors.append(f"Failed to set active flag via parted: {err}")
+                        try:
+                            sector = self.mbr.read_sector(disk)
+                        except OSError as ex:
+                            errors.append(f"Cannot read the MBR of {disk}: {ex}")
+                            raise _EarlyExit
+
+                        state = assess_mbr(sector, force=plan.force_mbr)
+                        if not state.needs_code_repair:
+                            messages.append(state.skip_reason or "MBR boot code does not need repair")
+                            plan.windows_target.partition.is_boot_flag = (
+                                win_part_num in active_primary_entries(sector)
+                            )
+                        else:
+                            # 1a. Back up the sector before touching the disk.
+                            if plan.backup_esp:
+                                backup_path = self.mbr.backup_sector(disk, plan.backup_dir)
+                                if backup_path is None:
+                                    errors.append(
+                                        f"Could not back up the current MBR of {disk}; aborting before "
+                                        f"making any changes. Re-run with --no-backup to skip the backup step."
+                                    )
+                                    raise _EarlyExit
+                                messages.append(f"Backup of current MBR saved to {backup_path}")
+                                backup_path_str = str(backup_path)
+
+                            # 1b. Mark the Windows partition active before the loader is
+                            # written: the loader chainloads whichever primary entry carries
+                            # the 0x80 flag, and the partition table is spliced into the
+                            # sector that gets written.
+                            if active_primary_entries(sector) != [win_part_num]:
+                                flag_ok, flag_msg, flag_err = self._set_active_flag(disk, win_part_num)
+                                if not flag_ok:
+                                    errors.append(flag_err)
+                                    raise _EarlyExit
+                                messages.append(flag_msg)
+
+                            # 1c. Write the loader and verify the result.
+                            mbr_ok, mbr_acts, mbr_errs = self.mbr.install(
+                                disk=disk,
+                                pttype=plan.windows_target.partition.pttype,
+                                force=plan.force_mbr,
+                                backup=False,
+                                expected_active=win_part_num,
+                            )
+                            messages.extend(mbr_acts)
+                            if not mbr_ok:
+                                errors.extend(mbr_errs)
+                                raise _EarlyExit
+                            # install() verified the loader chainloads exactly this partition
+                            plan.windows_target.partition.is_boot_flag = True
 
                 # Step 2: Deploy bootmgr and PCAT supporting assets
                 deploy_ok, actions, deploy_errs = self.deployer.deploy_legacy_boot_assets(

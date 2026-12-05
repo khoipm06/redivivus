@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import List, Optional
 
 from redivivus.bcd import BcdManager
-from redivivus.mbr import MBR_SIGNATURE, SIGNATURE_OFFSET, classify_mbr
+from redivivus.mbr import active_primary_entries, classify_mbr, signature_valid
 from redivivus.models import PartitionInfo, VerificationCheck
 
 def pe_image_ok(path: Path) -> bool:
@@ -197,6 +197,7 @@ def verify_legacy_recovery(
         )
 
     # Check MBR boot code (BIOS only)
+    mbr_kind: Optional[str] = None
     if windows_partition and windows_partition.pttype == "dos":
         disk = getattr(windows_partition, "disk", None)
         if disk:
@@ -205,40 +206,55 @@ def verify_legacy_recovery(
                     sector = fh.read(512)
                 if len(sector) != 512:
                     raise OSError("short read")
-                if sector[SIGNATURE_OFFSET:SIGNATURE_OFFSET + 2] != MBR_SIGNATURE:
+                mbr_kind = classify_mbr(sector)
+                active = active_primary_entries(sector)
+                if not signature_valid(sector):
                     checks.append(
                         VerificationCheck(
                             name="MBR Boot Code",
                             passed=False,
-                            details=f"MBR boot signature (0x55AA) missing on {disk}",
+                            details=f"MBR boot signature (0x55AA) missing on {disk}; the firmware will not boot this disk",
                             severity="ERROR",
                         )
                     )
-                elif all(b == 0 for b in sector[:0x1B8]):
+                elif mbr_kind == "blank":
                     checks.append(
                         VerificationCheck(
                             name="MBR Boot Code",
                             passed=False,
-                            details=f"MBR boot code on {disk} is blank; disk cannot boot",
+                            details=f"MBR boot code on {disk} is blank; no boot loader is present",
                             severity="ERROR",
                         )
                     )
-                elif classify_mbr(sector) == "foreign":
-                    checks.append(
-                        VerificationCheck(
-                            name="MBR Boot Code",
-                            passed=True,
-                            details=f"Third-party MBR boot code present on {disk} (e.g. GRUB); Windows boots via that chainloader",
-                            severity="WARNING",
+                elif mbr_kind == "redivivus":
+                    if not active:
+                        checks.append(
+                            VerificationCheck(
+                                name="MBR Boot Code",
+                                passed=False,
+                                details=f"Redivivus MBR loader on {disk} has no active partition to chainload",
+                                severity="ERROR",
+                            )
                         )
-                    )
+                    else:
+                        checks.append(
+                            VerificationCheck(
+                                name="MBR Boot Code",
+                                passed=True,
+                                details=f"Redivivus MBR loader on {disk}, active partition {active[0]}",
+                                severity="INFO",
+                            )
+                        )
                 else:
                     checks.append(
                         VerificationCheck(
                             name="MBR Boot Code",
                             passed=True,
-                            details=f"MBR boot code present on {disk}",
-                            severity="INFO",
+                            details=(
+                                f"Third-party MBR boot code on {disk}; the tool cannot verify its "
+                                f"bootability from the MBR alone, so it was left untouched"
+                            ),
+                            severity="WARNING",
                         )
                     )
             except OSError as ex:
@@ -253,14 +269,18 @@ def verify_legacy_recovery(
 
     # Check MBR boot flag if partition info is known
     if windows_partition and windows_partition.pttype == "dos":
+        # With the Redivivus loader the flag selects the partition that gets chainloaded,
+        # so a missing flag is a broken boot chain. A third-party loader may not need it.
+        severity = "ERROR" if mbr_kind == "redivivus" else "WARNING"
         checks.append(
             VerificationCheck(
                 name="MBR Active Boot Flag",
                 passed=windows_partition.is_boot_flag,
                 details=f"Partition {windows_partition.device} has boot flag active"
                 if windows_partition.is_boot_flag
-                else f"Partition {windows_partition.device} missing boot flag; required by legacy BIOS MBR",
-                severity="WARNING" if not windows_partition.is_boot_flag else "INFO",
+                else f"Partition {windows_partition.device} missing boot flag"
+                + ("; the Redivivus MBR loader would chainload another partition" if mbr_kind == "redivivus" else ""),
+                severity="INFO" if windows_partition.is_boot_flag else severity,
             )
         )
 
