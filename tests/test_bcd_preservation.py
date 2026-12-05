@@ -188,6 +188,68 @@ class TestBcdPreservation(unittest.TestCase):
                     windows_partition=this_install,
                 ))
 
+    def test_plan_describes_the_nvram_action_the_engine_takes(self):
+        """A matched entry is revived in the plan, not advertised as a fresh create."""
+        from redivivus.models import EfiBootEntry
+
+        esp_uuid = "11111111-2222-3333-4444-555555555555"
+        esp = PartitionInfo(
+            device="/dev/sda1", disk="/dev/sda", part_num=1, fstype="vfat", pttype="gpt",
+            role=PartitionRole.ESP, is_esp=True, part_uuid=esp_uuid,
+        )
+        win = WindowsInstallation(partition=self._windows().partition, product_name="Windows 11")
+        engine = RecoveryEngine()
+
+        entry = EfiBootEntry(
+            boot_num="0001", label="Windows Boot Manager", active=True,
+            file_path="\\EFI\\Microsoft\\Boot\\bootmgfw.efi", partition_guid=esp_uuid,
+        )
+        plan = engine.build_plan(
+            windows=win, esp=esp, boot_mode=BootMode.UEFI, update_nvram=True,
+            nvram_entries=[entry],
+        )
+        nvram = next(a for a in plan.actions if a.category == "NVRAM")
+        self.assertIn("Reuse existing NVRAM entry Boot0001", nvram.description)
+        self.assertNotIn("efibootmgr -c", nvram.command or "")
+
+        inactive = EfiBootEntry(
+            boot_num="0002", label="Windows Boot Manager", active=False,
+            file_path="\\EFI\\Microsoft\\Boot\\bootmgfw.efi", partition_guid=esp_uuid,
+        )
+        plan = engine.build_plan(
+            windows=win, esp=esp, boot_mode=BootMode.UEFI, update_nvram=True,
+            nvram_entries=[inactive],
+        )
+        nvram = next(a for a in plan.actions if a.category == "NVRAM")
+        self.assertIn("re-activate", nvram.description)
+        self.assertIn("efibootmgr -a -b 0002", nvram.command)
+
+        plan = engine.build_plan(
+            windows=win, esp=esp, boot_mode=BootMode.UEFI, update_nvram=True, nvram_entries=[],
+        )
+        nvram = next(a for a in plan.actions if a.category == "NVRAM")
+        self.assertIn("Create a new", nvram.description)
+        self.assertIn("efibootmgr -c", nvram.command)
+
+    def test_plan_states_the_backup_destination(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            win = self._windows()
+            engine = RecoveryEngine()
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS, backup_dir=tmp)
+            backup = next(a for a in plan.actions if a.category == "Backup")
+            self.assertIn(tmp, backup.description)
+
+    def test_plan_mentions_the_backup_destination_on_uefi(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            esp = PartitionInfo(
+                device="/dev/sda1", disk="/dev/sda", part_num=1, fstype="vfat", pttype="gpt",
+                role=PartitionRole.ESP, is_esp=True,
+            )
+            engine = RecoveryEngine()
+            plan = engine.build_plan(windows=self._windows(), esp=esp, boot_mode=BootMode.UEFI, backup_dir=tmp)
+            backup = next(a for a in plan.actions if a.category == "Backup")
+            self.assertIn(tmp, backup.description)
+
     def test_rebuild_bcd_forces_regeneration(self):
         win_uuid = "12345678-1234-5678-1234-567812345678"
         with tempfile.TemporaryDirectory() as tmp:

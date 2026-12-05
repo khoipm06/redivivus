@@ -59,6 +59,7 @@ class RecoveryEngine:
         force_mbr: bool = False,
         force_boot_flag: bool = False,
         rebuild_bcd: bool = False,
+        nvram_entries: Optional[List] = None,
     ) -> RecoveryPlan:
         """Constructs an atomic, step-by-step recovery plan."""
         actions: List[ActionItem] = []
@@ -69,10 +70,11 @@ class RecoveryEngine:
 
             # 1. Backup action
             if backup_esp:
+                dest = Path(backup_dir) if backup_dir else BootDeployer.default_backup_parent()
                 actions.append(
                     ActionItem(
                         category="Backup",
-                        description=f"Create timestamped backup of existing EFI/Microsoft directory on {esp.device}",
+                        description=f"Back up the existing EFI/Microsoft directory from {esp.device} to {dest} before any change",
                         target_path=f"{esp.mount_point or esp.device}/EFI/Microsoft",
                     )
                 )
@@ -125,20 +127,56 @@ class RecoveryEngine:
 
             # 6. NVRAM
             if update_nvram:
-                nvram_desc = (
-                    f"Register and prioritize 'Windows Boot Manager' entry via efibootmgr on {esp.disk} part {esp.part_num}"
-                    if set_first
-                    else f"Register 'Windows Boot Manager' entry via efibootmgr on {esp.disk} part {esp.part_num} (preserving existing boot order)"
-                )
+                # Describe the action the engine will actually take: an existing
+                # entry matched to this ESP is revived, not re-created.
+                existing_entry = NvramManager().find_windows_entry(
+                    nvram_entries or [], part_uuid=esp.part_uuid
+                ) if nvram_entries is not None else None
+                if existing_entry is not None:
+                    state = "active" if existing_entry.active else "inactive"
+                    nvram_desc = (
+                        f"Reuse existing NVRAM entry Boot{existing_entry.boot_num} "
+                        f"({existing_entry.label}, {state}) for this ESP"
+                        + ("" if existing_entry.active else ": re-activate it with efibootmgr -a")
+                        + (f" and move it to the front of the boot order (--set-first)" if set_first else
+                           "; existing boot order preserved")
+                    )
+                    nvram_cmd = (
+                        None if existing_entry.active and not set_first
+                        else f"efibootmgr -a -b {existing_entry.boot_num}" + (
+                            f"; efibootmgr -o {existing_entry.boot_num},..." if set_first else ""
+                        )
+                    )
+                else:
+                    nvram_desc = (
+                        f"Create a new 'Windows Boot Manager' NVRAM entry for {esp.disk} part {esp.part_num}"
+                        + (", moving it to the front of the boot order (--set-first)" if set_first else
+                           " without changing the existing boot order")
+                    )
+                    nvram_cmd = (
+                        f"efibootmgr -c -d {esp.disk} -p {esp.part_num} -L 'Windows Boot Manager' "
+                        f"-l '\\EFI\\Microsoft\\Boot\\bootmgfw.efi'"
+                    )
                 actions.append(
                     ActionItem(
                         category="NVRAM",
                         description=nvram_desc,
-                        command=f"efibootmgr -c -d {esp.disk} -p {esp.part_num} -L 'Windows Boot Manager' -l '\\EFI\\Microsoft\\Boot\\bootmgfw.efi'",
+                        command=nvram_cmd,
                     )
                 )
 
         else:
+            # 0. Back up the legacy boot chain before anything is written.
+            if backup_esp:
+                dest = Path(backup_dir) if backup_dir else BootDeployer.default_backup_parent()
+                actions.append(
+                    ActionItem(
+                        category="Backup",
+                        description=f"Back up the existing boot chain (\\Boot and bootmgr) from {windows.partition.device} to {dest} before any change",
+                        target_path=f"{windows.partition.mount_point or windows.partition.device}/Boot",
+                    )
+                )
+
             # 1. Make the firmware chain reach the Windows partition (BIOS/MBR disks only).
             # The loader chainloads whichever primary entry carries the active flag, so the
             # Windows partition is marked active before any code is written.

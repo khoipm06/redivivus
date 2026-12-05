@@ -38,6 +38,19 @@ def cmd_recover(args: argparse.Namespace) -> int:
     scanner = SystemScanner()
     engine = RecoveryEngine()
 
+    # A backup directory the tool cannot write to is a failure the user must see
+    # before approving the plan, not a surprise after it.
+    if getattr(args, "backup_dir", None) and not args.dry_run:
+        backup_target = Path(args.backup_dir)
+        try:
+            backup_target.mkdir(parents=True, exist_ok=True)
+            probe = backup_target / ".redivivus-write-test"
+            probe.touch()
+            probe.unlink()
+        except OSError as ex:
+            print(bold_red(f"Error: backup directory '{args.backup_dir}' cannot be used: {ex}"))
+            return 1
+
     # Dry-run must not touch the system: probing unmounted Windows partitions
     # requires mounting them (even read-only), so skip probing entirely.
     probe = not args.dry_run
@@ -154,6 +167,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
             force_mbr=getattr(args, "force_mbr", False),
             force_boot_flag=getattr(args, "force_boot_flag", False),
             rebuild_bcd=getattr(args, "rebuild_bcd", False),
+            nvram_entries=report.nvram_entries,
         )
 
         print(bold_cyan("\n[ Planned Recovery Actions ]"))

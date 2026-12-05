@@ -235,7 +235,7 @@ class TestEngine(unittest.TestCase):
         self.assertFalse(plan.force_fallback)
         nvram_actions = [a for a in plan.actions if a.category == "NVRAM"]
         self.assertEqual(len(nvram_actions), 1)
-        self.assertIn("preserving existing boot order", nvram_actions[0].description)
+        self.assertIn("without changing the existing boot order", nvram_actions[0].description)
 
     def test_build_plan_set_first_true_and_force_fallback(self):
         """US5-AC2 & US4-AC3: Explicit flags override dual-boot safety defaults."""
@@ -264,7 +264,7 @@ class TestEngine(unittest.TestCase):
         self.assertTrue(plan.set_first)
         self.assertTrue(plan.force_fallback)
         nvram_actions = [a for a in plan.actions if a.category == "NVRAM"]
-        self.assertIn("prioritize", nvram_actions[0].description)
+        self.assertIn("front of the boot order", nvram_actions[0].description)
         fb_actions = [a for a in plan.actions if a.category == "Fallback"]
         self.assertIn("force overwrite", fb_actions[0].description)
 
