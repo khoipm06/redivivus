@@ -67,8 +67,8 @@ This internal directory is the exact source repository that Windows' own `bcdboo
 4. **Resilient BCD Synthesis & Device Elements**: Deploys `BCD-Template` from the Windows installation or bundled canonical templates. Uses `hivexsh` to synthesize complete Windows Boot Manager (`{9dea862c-5cdd-4e70-acc1-f32b344d4795}`) and Windows OS Loader (`{b012b84d-c47c-4ed5-b722-c0c42163e569}`) objects, configuring 88-byte (`0x58`) HardDisk Partition device elements (GPT partition/disk GUIDs with Windows mixed-endian encoding, or MBR offsets and disk signatures), `winload` application paths, system root, and multi-string display order. Without `hivexsh`, a UEFI recovery falls back to an in-place binary patch of the bundled template; if the template cannot be configured, the recovery fails loudly instead of deploying an unbootable BCD. BIOS/MBR BCD requires `hivex`.
 5. **Dual-Boot Boot Order Preservation & NVRAM Integration**: Inspects existing entries via `efibootmgr`, revives inactive entries, and registers Windows Boot Manager. By default the existing boot order is preserved (Windows is appended, not moved ahead of Linux); pass `--set-first` to prioritize Windows. Existing entries are matched to this ESP by partition GUID, so stale entries pointing at a deleted disk are replaced instead of reused.
 6. **Hardware Firmware Fallback Strategy**: Buggy UEFI firmware on many laptops ignores or wipes NVRAM entries; Redivivus automatically installs the standard fallback loader (`\EFI\Boot\bootx64.efi`) ensuring guaranteed bootability.
-7. **Pre-flight Safety Backups**: Automatically creates timestamped backups of existing `EFI/Microsoft` directories and of the MBR before modifying any files. Backups go to `/var/backups/redivivus` (or `--backup-dir`), never to the ESP.
-8. **MBR Boot Repair (BIOS)**: Writes an original, clean-room MBR boot loader (no Microsoft code) that locates the 0x80-marked active partition and chainloads its boot sector via int 13h EDD. The disk signature and partition table are preserved; third-party boot code (e.g. GRUB) is left untouched unless `--force-mbr` is given, and GPT disks are never touched.
+7. **Pre-flight Safety Backups**: Automatically creates timestamped backups of existing `EFI/Microsoft` directories, the legacy boot chain (`\Boot` and `bootmgr`), and the MBR before modifying any files. Backups go to `/var/backups/redivivus` (or `--backup-dir`), never to the target partition.
+8. **MBR Boot Repair (BIOS)**: Writes an original, clean-room MBR boot loader (no Microsoft code) that locates the 0x80-marked active partition and chainloads its boot sector via int 13h EDD. The loader is written only when the disk provably cannot boot — a missing `0x55AA` signature or a blank code area; third-party boot code (e.g. GRUB) is preserved unless `--force-mbr` is given, the active flag of a working third-party chain is never moved unless `--force-boot-flag`, and GPT disks are never touched.
 9. **Dry-Run Simulation**: `--dry-run` previews every planned action, target file, and shell command without altering disk state.
 
 ---
@@ -197,9 +197,11 @@ sudo redivivus recover --win /dev/sda2 --esp /dev/sda1 --mode UEFI -y
 | `--dry-run` | Simulate and preview all actions without writing to disk |
 | `--no-fallback` | Skip deploying `\EFI\Boot\bootx64.efi` |
 | `--no-nvram` | Skip modifying motherboard UEFI NVRAM entries |
-| `--no-backup` | Skip pre-flight safety backup of existing ESP files |
-| `--no-mbr` | Skip repairing the MBR boot code (BIOS mode) |
+| `--no-backup` | Skip pre-flight safety backup of existing boot files |
+| `--no-mbr` | Skip MBR boot-code repair and the active boot flag (BIOS mode) |
 | `--force-mbr` | Overwrite a third-party MBR boot code (e.g. GRUB) with the Windows-compatible one |
+| `--force-boot-flag` | Move the active boot flag to the Windows partition even when another boot chain (e.g. GRUB) is active |
+| `--rebuild-bcd` | Regenerate the BCD instead of keeping one that is valid and already targets this Windows install |
 | `--backup-dir <dir>` | Where pre-flight backups are stored (default: `/var/backups/redivivus` for root, otherwise a per-user temp directory). Backups are never written to the ESP itself |
 | `-y`, `--yes` | Confirm all prompts automatically |
 | `--json` | Format scan output as JSON |
@@ -220,9 +222,13 @@ Redivivus includes an exhaustive unit and integration test suite covering:
 
 ## Legacy BIOS / MBR repair
 
-For BIOS systems, `recover` performs four steps beyond copying boot files: it sets the partition's active flag, writes an original clean-room MBR boot loader, deploys `bootmgr` and the PCAT BCD, and verifies the result.
+For BIOS systems, `recover` copies the boot files, backs up the existing boot chain, marks the Windows partition active, writes an original clean-room MBR boot loader, deploys `bootmgr` and the PCAT BCD, and verifies the result.
 
-The MBR code is a clean-room implementation written for this project (see `redivivus/mbr.asm`). It is **not** a copy of Microsoft's `bootsect.exe` code; it implements the same publicly documented mechanism — locate the `0x80`-marked primary partition and chainload its boot sector. It preserves the disk signature and partition table, backs up the original sector before writing (aborting if the backup fails), never touches GPT disks, and refuses to overwrite third-party boot code (e.g. GRUB) unless `--force-mbr` is passed. It does **not** repair a damaged VBR or `boot.sdi`; those come from the Windows installation itself and are copied verbatim.
+The MBR code is a clean-room implementation written for this project (see `redivivus/mbr.asm`). It is **not** a copy of Microsoft's `bootsect.exe` code; it implements the same publicly documented mechanism — locate the `0x80`-marked primary partition and chainload its boot sector. The disk signature and partition table are preserved, the original sector is backed up before writing (aborting if the backup fails), and GPT disks are never touched.
+
+The repair trigger is liveness, not guesswork: the loader is written only when the disk provably cannot boot, which means a missing `0x55AA` signature or a blank code area. Third-party boot code (e.g. GRUB) cannot be proven broken from the MBR alone, so it is preserved unless `--force-mbr` is passed. The active flag is moved only when the disk carries the Redivivus loader — which cannot boot Windows without it — or when `--force-boot-flag` is passed; a working third-party chain keeps its active partition.
+
+The BCD is left alone when it is valid and already references the Windows partition and this ESP; a missing, corrupt, or pointing-elsewhere hive is rebuilt, and `--rebuild-bcd` always rebuilds. The tool does **not** repair a damaged VBR or `boot.sdi`; those come from the Windows installation itself and are copied verbatim.
 
 Run the test suite:
 ```bash
