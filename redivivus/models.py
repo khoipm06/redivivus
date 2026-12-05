@@ -181,6 +181,8 @@ class RecoveryPlan:
     set_first: bool = False
     dry_run: bool = False
     backup_dir: Optional[str] = None
+    fix_mbr: bool = True
+    force_mbr: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -203,6 +205,8 @@ class RecoveryPlan:
             "set_first": self.set_first,
             "dry_run": self.dry_run,
             "backup_dir": self.backup_dir,
+            "fix_mbr": self.fix_mbr,
+            "force_mbr": self.force_mbr,
         }
 
 

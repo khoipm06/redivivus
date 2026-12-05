@@ -19,6 +19,7 @@ from redivivus.models import (
     VerificationCheck,
     WindowsInstallation,
 )
+from redivivus.mbr import MbrRepairer, MBR_SIGNATURE, SIGNATURE_OFFSET, classify_mbr
 from redivivus.nvram import NvramManager
 
 
@@ -38,6 +39,7 @@ class RecoveryEngine:
         self.bcd = bcd_manager or BcdManager()
         self.deployer = deployer or BootDeployer()
         self.nvram = nvram_manager or NvramManager()
+        self.mbr = MbrRepairer()
 
     def build_plan(
         self,
@@ -51,6 +53,8 @@ class RecoveryEngine:
         backup_esp: bool = True,
         dry_run: bool = False,
         backup_dir: Optional[str] = None,
+        fix_mbr: bool = True,
+        force_mbr: bool = False,
     ) -> RecoveryPlan:
         """Constructs an atomic, step-by-step recovery plan."""
         actions: List[ActionItem] = []
@@ -139,6 +143,19 @@ class RecoveryEngine:
                     )
                 )
 
+            # 1b. Repair MBR boot code (BIOS / MBR-partitioned disks only)
+            if fix_mbr and windows.partition.pttype == "dos":
+                actions.append(
+                    ActionItem(
+                        category="MBR",
+                        description=(
+                            f"Write MBR boot code to {disk} (preserves disk signature and partition table; "
+                            "skipped when a foreign boot loader such as GRUB is present, unless --force-mbr)"
+                        ),
+                        target_path=disk,
+                    )
+                )
+
             # 2. Deploy bootmgr to root
             actions.append(
                 ActionItem(
@@ -178,6 +195,8 @@ class RecoveryEngine:
             set_first=set_first,
             dry_run=dry_run,
             backup_dir=backup_dir,
+            fix_mbr=fix_mbr,
+            force_mbr=force_mbr,
         )
 
     def execute_recovery(
@@ -310,9 +329,27 @@ class RecoveryEngine:
                     windows_partition=plan.windows_target.partition,
                 )
             else:
-                # Step 1: Set bootable/active flag on MBR if needed
-                if plan.windows_target.partition.pttype == "dos" and not plan.windows_target.partition.is_boot_flag:
-                    disk = plan.windows_target.partition.disk
+                disk = plan.windows_target.partition.disk
+                is_mbr_disk = plan.windows_target.partition.pttype == "dos"
+
+                # Step 1: Repair the MBR boot code first — an MBR failure aborts
+                # before any other on-disk changes are made (same policy as the
+                # UEFI pre-flight backup).
+                if is_mbr_disk and getattr(plan, "fix_mbr", True):
+                    mbr_ok, mbr_acts, mbr_errs = self.mbr.install(
+                        disk=disk,
+                        pttype=plan.windows_target.partition.pttype,
+                        force=plan.force_mbr,
+                        backup=plan.backup_esp,
+                        backup_dir=plan.backup_dir,
+                    )
+                    messages.extend(mbr_acts)
+                    if not mbr_ok:
+                        errors.extend(mbr_errs)
+                        raise _EarlyExit
+
+                # Step 2: Set bootable/active flag on MBR if needed
+                if is_mbr_disk and not plan.windows_target.partition.is_boot_flag:
                     pnum = plan.windows_target.partition.part_num
                     cmd = ["parted", "-s", disk, "set", str(pnum), "boot", "on"]
                     ret, out, err = self.deployer._run_cmd(cmd)
@@ -320,14 +357,6 @@ class RecoveryEngine:
                         messages.append(f"Set active boot flag on {plan.windows_target.partition.device}")
                     else:
                         errors.append(f"Failed to set active flag via parted: {err}")
-
-                # NOTE: legacy MBR boot code itself is NOT repaired (would require Microsoft MBR code).
-                # If the disk's MBR/VBR was wiped, bootmgr will not chainload and a WinPE `bootrec /fixmbr`
-                # (or ms-sys) is required in addition to this tool.
-                messages.append(
-                    "Note: legacy MBR boot code is not repaired by this tool; if the disk's Master Boot "
-                    "Record was overwritten, run 'bootrec /fixmbr' from Windows recovery media or use ms-sys."
-                )
 
                 # Step 2: Deploy bootmgr and PCAT supporting assets
                 deploy_ok, actions, deploy_errs = self.deployer.deploy_legacy_boot_assets(
@@ -348,7 +377,11 @@ class RecoveryEngine:
                 if bcd_ok:
                     messages.append(f"Legacy BCD hive created at {target_bcd}")
                 else:
-                    errors.append(f"Failed to generate legacy BCD hive at {target_bcd}")
+                    detail = getattr(self.bcd, "last_error", None)
+                    errors.append(
+                        f"Failed to generate legacy BCD hive at {target_bcd}"
+                        + (f": {detail}" if detail else "")
+                    )
 
                 # Step 4: Verification checks
                 checks = self.verify_legacy_recovery(esp_root or win_root, plan.windows_target.partition)
@@ -563,6 +596,61 @@ class RecoveryEngine:
                     severity="INFO",
                 )
             )
+
+        # Check MBR boot code (BIOS only)
+        if windows_partition and windows_partition.pttype == "dos":
+            disk = getattr(windows_partition, "disk", None)
+            if disk:
+                try:
+                    with open(disk, "rb", buffering=0) as fh:
+                        sector = fh.read(512)
+                    if len(sector) != 512:
+                        raise OSError("short read")
+                    if sector[SIGNATURE_OFFSET:SIGNATURE_OFFSET + 2] != MBR_SIGNATURE:
+                        checks.append(
+                            VerificationCheck(
+                                name="MBR Boot Code",
+                                passed=False,
+                                details=f"MBR boot signature (0x55AA) missing on {disk}",
+                                severity="ERROR",
+                            )
+                        )
+                    elif all(b == 0 for b in sector[:0x1B8]):
+                        checks.append(
+                            VerificationCheck(
+                                name="MBR Boot Code",
+                                passed=False,
+                                details=f"MBR boot code on {disk} is blank; disk cannot boot",
+                                severity="ERROR",
+                            )
+                        )
+                    elif classify_mbr(sector) == "foreign":
+                        checks.append(
+                            VerificationCheck(
+                                name="MBR Boot Code",
+                                passed=True,
+                                details=f"Third-party MBR boot code present on {disk} (e.g. GRUB); Windows boots via that chainloader",
+                                severity="WARNING",
+                            )
+                        )
+                    else:
+                        checks.append(
+                            VerificationCheck(
+                                name="MBR Boot Code",
+                                passed=True,
+                                details=f"MBR boot code present on {disk}",
+                                severity="INFO",
+                            )
+                        )
+                except OSError as ex:
+                    checks.append(
+                        VerificationCheck(
+                            name="MBR Boot Code",
+                            passed=True,
+                            details=f"Unable to read {disk} to verify MBR boot code: {ex}",
+                            severity="INFO",
+                        )
+                    )
 
         # Check MBR boot flag if partition info is known
         if windows_partition and windows_partition.pttype == "dos":

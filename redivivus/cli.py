@@ -586,6 +586,8 @@ def cmd_recover(args: argparse.Namespace) -> int:
             backup_esp=not args.no_backup,
             dry_run=args.dry_run,
             backup_dir=getattr(args, "backup_dir", None),
+            fix_mbr=not getattr(args, "no_mbr", False),
+            force_mbr=getattr(args, "force_mbr", False),
         )
 
         print(bold_cyan("\n[ Planned Recovery Actions ]"))
@@ -685,12 +687,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     # recover
     p_rec = subparsers.add_parser("recover", help="Recover and rebuild Windows bootloader")
-    p_rec.add_argument("--win", type=str, help="Target Windows partition device (e.g. /dev/sda2)")
-    p_rec.add_argument("--esp", type=str, help="Target EFI System Partition (e.g. /dev/sda1)")
+    p_rec.add_argument("--win", type=str, help="Target Windows partition device (e.g. /dev/nvme0n1p2)")
+    p_rec.add_argument("--esp", type=str, help="Target EFI System Partition (e.g. /dev/nvme0n1p1)")
     p_rec.add_argument("--mode", choices=["AUTO", "UEFI", "BIOS"], default="AUTO", help="Boot mode")
     p_rec.add_argument("--dry-run", action="store_true", help="Preview plan without modifying disk")
     p_rec.add_argument("--no-fallback", action="store_true", help="Skip deploying fallback bootx64.efi")
     p_rec.add_argument("--force-fallback", action="store_true", help="Force overwrite of existing non-Windows fallback bootloader (e.g. GRUB/shim)")
+    p_rec.add_argument("--no-mbr", action="store_true", help="Skip repairing the MBR boot code in BIOS mode")
+    p_rec.add_argument("--force-mbr", action="store_true", help="Overwrite a third-party MBR boot code (e.g. GRUB) with the Windows-compatible one")
     p_rec.add_argument("--no-nvram", action="store_true", help="Skip modifying UEFI NVRAM boot entries")
     p_rec.add_argument("--set-first", action="store_true", help="Prioritize Windows in UEFI NVRAM boot order (default: False to preserve GRUB)")
     p_rec.add_argument("--no-backup", action="store_true", help="Skip creating safety pre-flight backup")
