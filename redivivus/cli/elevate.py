@@ -54,12 +54,12 @@ def ensure_root_privileges(args: argparse.Namespace) -> bool:
 
     print(bold_yellow("\n[!] Root privileges are required to modify EFI bootloader files."))
     try:
-        reply = input("Elevate privileges using sudo? [Y/n]: ").strip().lower()
+        reply = input("Elevate privileges using sudo? [y/N]: ").strip().lower()
     except (EOFError, KeyboardInterrupt):
         print("\nOperation cancelled.")
         return False
 
-    if reply in ("", "y", "yes"):
+    if reply in ("y", "yes"):
         return elevate_privileges()
 
     print(bold_red("\nRecovery cancelled: Root privileges are required to write EFI files."))

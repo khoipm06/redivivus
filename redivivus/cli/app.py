@@ -42,7 +42,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_rec.add_argument("--set-first", action="store_true", help="Prioritize Windows in UEFI NVRAM boot order (default: False to preserve GRUB)")
     p_rec.add_argument("--no-backup", action="store_true", help="Skip creating safety pre-flight backup")
     p_rec.add_argument("--backup-dir", type=str, default=None, help="Directory for pre-flight backups (default: /var/backups/redivivus for root, else per-user temp dir)")
-    p_rec.add_argument("-y", "--yes", action="store_true", help="Auto-confirm all prompts")
+    p_rec.add_argument("-y", "--yes", action="store_true", help="Auto-confirm prompts and elevate automatically with sudo when root privileges are required")
 
     return parser
 

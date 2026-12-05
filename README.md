@@ -63,7 +63,7 @@ This internal directory is the exact source repository that Windows' own `bcdboo
 2. **Universal Boot Support**:
    - **UEFI / GPT**: Deploys `bootmgfw.efi`, sets up localized fonts/resources, creates valid BCD, and installs standard `\EFI\Boot\bootx64.efi` fallback loader.
    - **Legacy BIOS / MBR**: Deploys `bootmgr` to partition root, supporting assets to `\Boot\`, creates the legacy PCAT BCD hive, and repairs the MBR boot loader (item 8).
-3. **Automated Partition & OS Discovery**: Scans all block devices, identifies Windows installations (including product version), discovers candidate ESPs, and inspects NVRAM entries.
+3. **Automated Partition & OS Discovery**: Scans all block devices, identifies Windows installations with their product version (read from the `SOFTWARE` registry hive via `hivexget`, falling back to license strings and the partition label), discovers candidate ESPs, and inspects NVRAM entries.
 4. **Resilient BCD Synthesis & Device Elements**: Deploys `BCD-Template` from the Windows installation or bundled canonical templates. Uses `hivexsh` to synthesize complete Windows Boot Manager (`{9dea862c-5cdd-4e70-acc1-f32b344d4795}`) and Windows OS Loader (`{b012b84d-c47c-4ed5-b722-c0c42163e569}`) objects, configuring 88-byte (`0x58`) HardDisk Partition device elements (GPT partition/disk GUIDs with Windows mixed-endian encoding, or MBR offsets and disk signatures), `winload` application paths, system root, and multi-string display order. Without `hivexsh`, both UEFI and BIOS recoveries fall back to an in-place binary patch of the bundled template; if the template cannot be configured, the recovery fails loudly instead of deploying an unbootable BCD.
 5. **Dual-Boot Boot Order Preservation & NVRAM Integration**: Inspects existing entries via `efibootmgr`, revives inactive entries, and registers Windows Boot Manager. By default the existing boot order is preserved (Windows is appended, not moved ahead of Linux); pass `--set-first` to prioritize Windows. Existing entries are matched to this ESP by partition GUID, so stale entries pointing at a deleted disk are replaced instead of reused.
 6. **Hardware Firmware Fallback Strategy**: Buggy UEFI firmware on many laptops ignores or wipes NVRAM entries; Redivivus automatically installs the standard fallback loader (`\EFI\Boot\bootx64.efi`) ensuring guaranteed bootability.
@@ -196,17 +196,20 @@ sudo redivivus recover --win /dev/sda2 --esp /dev/sda1 --mode UEFI -y
 | `--mode <AUTO\|UEFI\|BIOS>` | Force boot mode (defaults to `AUTO`) |
 | `--dry-run` | Simulate and preview all actions without writing to disk |
 | `--no-fallback` | Skip deploying `\EFI\Boot\bootx64.efi` |
+| `--force-fallback` | Overwrite a non-Windows fallback loader (GRUB/shim) at `\EFI\Boot\bootx64.efi` |
 | `--no-nvram` | Skip modifying motherboard UEFI NVRAM entries |
 | `--no-backup` | Skip pre-flight safety backup of existing boot files |
 | `--no-mbr` | Skip MBR boot-code repair and the active boot flag (BIOS mode) |
 | `--force-mbr` | Overwrite a third-party MBR boot code (e.g. GRUB) with the Windows-compatible one |
 | `--force-boot-flag` | Move the active boot flag to the Windows partition even when another boot chain (e.g. GRUB) is active |
+| `--force-esp` | Accept a FAT partition that lacks the EFI System Partition type GUID as the `--esp` target |
 | `--rebuild-bcd` | Regenerate the BCD instead of keeping one that is valid and already targets this Windows install |
 | `--backup-dir <dir>` | Where pre-flight backups are stored (default: `/var/backups/redivivus` for root, otherwise a per-user temp directory). Backups are never written to the ESP itself |
-| `-y`, `--yes` | Confirm all prompts automatically |
-| `--json` | Format scan output as JSON |
+| `-y`, `--yes` | Confirm prompts automatically and elevate with sudo when root privileges are required |
 
-Cancelling the confirmation prompt exits with status 1. Recovery only reports success when the deployed boot files verify and the BCD hive validates; a failed BCD or deploy step is an error, not a warning. Pre-flight backups are taken before any boot files are modified; if the backup cannot be created, recovery aborts without touching the ESP.
+`redivivus scan` also accepts `--json` for machine-readable output.
+
+Cancelling the confirmation prompt exits with status 1. Recovery only reports success when the deployed boot files verify and the BCD hive validates; a failed BCD or deploy step is an error, not a warning. Pre-flight backups are taken before any boot files are modified; if the backup cannot be created, recovery aborts without touching the ESP. The plan lists the destination of every backup and the exact `efibootmgr` command that will run, so what the prompt shows is what the recovery does.
 
 ---
 
