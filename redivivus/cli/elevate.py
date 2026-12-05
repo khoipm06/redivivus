@@ -1,5 +1,6 @@
 """Privilege elevation helpers for redivivus commands."""
 
+import argparse
 import os
 import shutil
 import sys
