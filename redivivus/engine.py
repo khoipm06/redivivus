@@ -19,7 +19,8 @@ from redivivus.models import (
     VerificationCheck,
     WindowsInstallation,
 )
-from redivivus.mbr import MbrRepairer, MBR_SIGNATURE, SIGNATURE_OFFSET, classify_mbr
+from redivivus.mbr import MbrRepairer
+from redivivus.verify import verify_legacy_recovery, verify_uefi_recovery
 from redivivus.nvram import NvramManager
 
 
@@ -322,7 +323,8 @@ class RecoveryEngine:
                         messages.append(warning_note)
 
                 # Step 5: Post-recovery verification
-                checks = self.verify_uefi_recovery(
+                checks = verify_uefi_recovery(
+                    self.bcd,
                     esp_root,
                     plan.install_fallback_bootx64,
                     esp_partition=plan.esp_target,
@@ -384,7 +386,7 @@ class RecoveryEngine:
                     )
 
                 # Step 4: Verification checks
-                checks = self.verify_legacy_recovery(esp_root or win_root, plan.windows_target.partition)
+                checks = verify_legacy_recovery(self.bcd, esp_root or win_root, plan.windows_target.partition)
         except _EarlyExit:
             # Preflight aborted before touching the ESP; errors already recorded.
             pass
@@ -411,258 +413,3 @@ class RecoveryEngine:
             backup_dir=backup_path_str,
             verification_checks=checks,
         )
-
-    @staticmethod
-    def _pe_image_ok(path: Path) -> bool:
-        """Minimal PE sanity check: MZ signature and PE\\0\\0 at the e_lfanew offset."""
-        try:
-            with open(path, "rb") as f:
-                head = f.read(64)
-                if len(head) < 64 or head[:2] != b"MZ":
-                    return False
-                e_lfanew = int.from_bytes(head[0x3C:0x40], "little")
-                f.seek(e_lfanew)
-                return f.read(4) == b"PE\x00\x00"
-        except OSError:
-            return False
-
-    def verify_uefi_recovery(
-        self,
-        esp_root: Path,
-        check_fallback: bool = True,
-        esp_partition: Optional[PartitionInfo] = None,
-        windows_partition: Optional[PartitionInfo] = None,
-    ) -> List[VerificationCheck]:
-        """Runs post-recovery integrity checks on the ESP."""
-        checks: List[VerificationCheck] = []
-
-        bootmgfw = esp_root / "EFI" / "Microsoft" / "Boot" / "bootmgfw.efi"
-        if bootmgfw.exists() and bootmgfw.stat().st_size > 0 and self._pe_image_ok(bootmgfw):
-            checks.append(
-                VerificationCheck(
-                    name="Windows Boot Manager EFI Binary",
-                    passed=True,
-                    details=f"Present at {bootmgfw} ({bootmgfw.stat().st_size} bytes, valid PE image)",
-                )
-            )
-        elif bootmgfw.exists():
-            checks.append(
-                VerificationCheck(
-                    name="Windows Boot Manager EFI Binary",
-                    passed=False,
-                    details=f"bootmgfw.efi exists at {bootmgfw} but is not a valid PE image",
-                    severity="ERROR",
-                )
-            )
-        else:
-            checks.append(
-                VerificationCheck(
-                    name="Windows Boot Manager EFI Binary",
-                    passed=False,
-                    details="bootmgfw.efi is missing or empty in EFI/Microsoft/Boot/",
-                    severity="ERROR",
-                )
-            )
-
-        boot_sdi = esp_root / "EFI" / "Microsoft" / "Boot" / "boot.sdi"
-        if boot_sdi.exists() and boot_sdi.stat().st_size > 0:
-            checks.append(
-                VerificationCheck(
-                    name="boot.sdi (Windows Recovery/PE support)",
-                    passed=True,
-                    details=f"Present at {boot_sdi}",
-                    severity="INFO",
-                )
-            )
-        else:
-            checks.append(
-                VerificationCheck(
-                    name="boot.sdi (Windows Recovery/PE support)",
-                    passed=False,
-                    details="boot.sdi missing; Windows may still boot, but WinRE/WinPE boot media will fail",
-                    severity="WARNING",
-                )
-            )
-
-        bcd_file = esp_root / "EFI" / "Microsoft" / "Boot" / "BCD"
-        bcd_info = self.bcd.inspect_bcd(bcd_file)
-        bcd_problems = []
-        if not bcd_info["valid_hive"]:
-            bcd_problems.append("not a valid registry hive")
-        for part, label in ((esp_partition, "ESP"), (windows_partition, "Windows partition")):
-            if not (part and part.part_uuid):
-                continue
-            guid_state = self.bcd.bcd_contains_guid(bcd_file, part.part_uuid)
-            if guid_state is False:
-                bcd_problems.append(f"{label} GUID {part.part_uuid} not found (device elements point elsewhere)")
-            # None means the partition ID is not a 128-bit GUID (e.g. MBR) — check skipped
-
-        if not bcd_problems and bcd_info["has_bootmgr_guid"]:
-            checks.append(
-                VerificationCheck(
-                    name="BCD Registry Hive",
-                    passed=True,
-                    details=f"Valid, configured BCD hive at {bcd_file} ({bcd_info['size_bytes']} bytes)",
-                )
-            )
-        else:
-            checks.append(
-                VerificationCheck(
-                    name="BCD Registry Hive",
-                    passed=False,
-                    details="BCD hive failed verification: " + "; ".join(bcd_problems or ["missing BootManager entries"]),
-                    severity="ERROR",
-                )
-            )
-
-        if check_fallback:
-            fallback = esp_root / "EFI" / "Boot" / "bootx64.efi"
-            if fallback.exists() and fallback.stat().st_size > 0:
-                checks.append(
-                    VerificationCheck(
-                        name="UEFI Fallback Loader (bootx64.efi)",
-                        passed=True,
-                        details=f"Present at {fallback}",
-                        severity="INFO",
-                    )
-                )
-            else:
-                checks.append(
-                    VerificationCheck(
-                        name="UEFI Fallback Loader (bootx64.efi)",
-                        passed=False,
-                        details="Fallback loader is missing in EFI/Boot/",
-                        severity="WARNING",
-                    )
-                )
-
-        return checks
-
-    def verify_legacy_recovery(
-        self,
-        boot_root: Path,
-        windows_partition: Optional[PartitionInfo] = None,
-    ) -> List[VerificationCheck]:
-        """Runs post-recovery integrity checks on active legacy partition."""
-        checks: List[VerificationCheck] = []
-
-        bootmgr = boot_root / "bootmgr"
-        if bootmgr.exists() and bootmgr.stat().st_size > 1024:
-            checks.append(
-                VerificationCheck(
-                    name="Legacy bootmgr Executable",
-                    passed=True,
-                    details=f"Present at {bootmgr} ({bootmgr.stat().st_size} bytes)",
-                )
-            )
-        else:
-            checks.append(
-                VerificationCheck(
-                    name="Legacy bootmgr Executable",
-                    passed=False,
-                    details="bootmgr is missing at partition root",
-                    severity="ERROR",
-                )
-            )
-
-        bcd_file = boot_root / "Boot" / "BCD"
-        bcd_info = self.bcd.inspect_bcd(bcd_file)
-        if bcd_info["valid_hive"] and bcd_info["has_bootmgr_guid"]:
-            checks.append(
-                VerificationCheck(
-                    name="Legacy BCD Registry Hive",
-                    passed=True,
-                    details=f"Valid legacy BCD hive with Boot Manager at {bcd_file}",
-                )
-            )
-        else:
-            checks.append(
-                VerificationCheck(
-                    name="Legacy BCD Registry Hive",
-                    passed=False,
-                    details="BCD hive is missing, corrupt, or missing Boot Manager entries in /Boot/",
-                    severity="ERROR",
-                )
-            )
-
-        # Check supporting PCAT files
-        sdi_file = boot_root / "Boot" / "boot.sdi"
-        if sdi_file.exists():
-            checks.append(
-                VerificationCheck(
-                    name="PCAT Supporting Assets (boot.sdi)",
-                    passed=True,
-                    details=f"Present at {sdi_file}",
-                    severity="INFO",
-                )
-            )
-
-        # Check MBR boot code (BIOS only)
-        if windows_partition and windows_partition.pttype == "dos":
-            disk = getattr(windows_partition, "disk", None)
-            if disk:
-                try:
-                    with open(disk, "rb", buffering=0) as fh:
-                        sector = fh.read(512)
-                    if len(sector) != 512:
-                        raise OSError("short read")
-                    if sector[SIGNATURE_OFFSET:SIGNATURE_OFFSET + 2] != MBR_SIGNATURE:
-                        checks.append(
-                            VerificationCheck(
-                                name="MBR Boot Code",
-                                passed=False,
-                                details=f"MBR boot signature (0x55AA) missing on {disk}",
-                                severity="ERROR",
-                            )
-                        )
-                    elif all(b == 0 for b in sector[:0x1B8]):
-                        checks.append(
-                            VerificationCheck(
-                                name="MBR Boot Code",
-                                passed=False,
-                                details=f"MBR boot code on {disk} is blank; disk cannot boot",
-                                severity="ERROR",
-                            )
-                        )
-                    elif classify_mbr(sector) == "foreign":
-                        checks.append(
-                            VerificationCheck(
-                                name="MBR Boot Code",
-                                passed=True,
-                                details=f"Third-party MBR boot code present on {disk} (e.g. GRUB); Windows boots via that chainloader",
-                                severity="WARNING",
-                            )
-                        )
-                    else:
-                        checks.append(
-                            VerificationCheck(
-                                name="MBR Boot Code",
-                                passed=True,
-                                details=f"MBR boot code present on {disk}",
-                                severity="INFO",
-                            )
-                        )
-                except OSError as ex:
-                    checks.append(
-                        VerificationCheck(
-                            name="MBR Boot Code",
-                            passed=True,
-                            details=f"Unable to read {disk} to verify MBR boot code: {ex}",
-                            severity="INFO",
-                        )
-                    )
-
-        # Check MBR boot flag if partition info is known
-        if windows_partition and windows_partition.pttype == "dos":
-            checks.append(
-                VerificationCheck(
-                    name="MBR Active Boot Flag",
-                    passed=windows_partition.is_boot_flag,
-                    details=f"Partition {windows_partition.device} has boot flag active"
-                    if windows_partition.is_boot_flag
-                    else f"Partition {windows_partition.device} missing boot flag; required by legacy BIOS MBR",
-                    severity="WARNING" if not windows_partition.is_boot_flag else "INFO",
-                )
-            )
-
-        return checks
