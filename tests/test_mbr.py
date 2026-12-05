@@ -133,6 +133,53 @@ class TestMbrRepairer(unittest.TestCase):
             self.assertTrue(ok)
             self.assertTrue(any("already" in a.lower() for a in actions))
 
+    def test_broken_signature_is_repaired(self):
+        """A garbage code area with a missing 0x55AA cannot boot at all: repair it."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "disk.img")
+            sector = bytearray(_sample_sector(boot_code=b"\xE9" * 0x1B8, sig=b"\x00\x00"))
+            Path(img).write_bytes(bytes(sector))
+            ok, actions, errors = MbrRepairer().install(img, pttype="dos", backup=False)
+            self.assertTrue(ok, errors)
+            self.assertTrue(Path(img).read_bytes().startswith(MBR_CODE))
+            self.assertTrue(any("0x55AA" in a for a in actions))
+
+    def test_garbage_code_with_valid_signature_is_preserved(self):
+        """Foreign code with a valid signature may still work; the tool cannot prove it dead."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "disk.img")
+            sector = bytearray(_sample_sector(boot_code=b"\xE9" * 0x1B8))
+            Path(img).write_bytes(bytes(sector))
+            before = Path(img).read_bytes()
+            ok, actions, errors = MbrRepairer().install(img, pttype="dos", backup=False)
+            self.assertTrue(ok)
+            self.assertEqual(Path(img).read_bytes(), before)
+            self.assertTrue(any("--force-mbr" in a for a in actions))
+
+    def test_our_code_without_active_entry_gets_no_write(self):
+        """Our loader is installed but no partition is active: no code write fixes that."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "disk.img")
+            sector = bytearray(build_mbr_sector(_sample_sector()))
+            sector[0x1BE + 0] = 0x00  # clear the active flag
+            Path(img).write_bytes(bytes(sector))
+            before = Path(img).read_bytes()
+            ok, actions, errors = MbrRepairer().install(img, pttype="dos", backup=False)
+            self.assertTrue(ok)
+            self.assertEqual(Path(img).read_bytes(), before)
+            self.assertTrue(any("active" in a.lower() for a in actions))
+
+    def test_active_entry_must_be_the_windows_partition(self):
+        """A loader that would chainload a foreign active partition is a failed repair."""
+        with tempfile.TemporaryDirectory() as tmp:
+            img = os.path.join(tmp, "disk.img")
+            self._image(img)
+            ok, actions, errors = MbrRepairer().install(
+                img, pttype="dos", backup=False, expected_active=2
+            )
+            self.assertFalse(ok)
+            self.assertTrue(any("active" in e for e in errors))
+
 
 @unittest.skipUnless(shutil.which("qemu-system-x86_64"), "qemu-system-x86_64 not available")
 class TestMbrBootInQemu(unittest.TestCase):
