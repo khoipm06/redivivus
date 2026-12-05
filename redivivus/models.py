@@ -184,6 +184,7 @@ class RecoveryPlan:
     fix_mbr: bool = True
     force_mbr: bool = False
     force_boot_flag: bool = False
+    rebuild_bcd: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -209,6 +210,7 @@ class RecoveryPlan:
             "fix_mbr": self.fix_mbr,
             "force_mbr": self.force_mbr,
             "force_boot_flag": self.force_boot_flag,
+            "rebuild_bcd": self.rebuild_bcd,
         }
 
 

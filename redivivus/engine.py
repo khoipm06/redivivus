@@ -57,6 +57,7 @@ class RecoveryEngine:
         fix_mbr: bool = True,
         force_mbr: bool = False,
         force_boot_flag: bool = False,
+        rebuild_bcd: bool = False,
     ) -> RecoveryPlan:
         """Constructs an atomic, step-by-step recovery plan."""
         actions: List[ActionItem] = []
@@ -97,7 +98,11 @@ class RecoveryEngine:
             actions.append(
                 ActionItem(
                     category="BCD",
-                    description=f"Deploy and configure Windows BCD registry hive (targeting OS on {windows.partition.device})",
+                    description=(
+                        f"Keep the existing Windows BCD registry hive when it is valid and already "
+                        f"targets the OS on {windows.partition.device}; otherwise deploy and configure "
+                        f"a new one (--rebuild-bcd always regenerates)"
+                    ),
                     target_path=f"{esp.mount_point or esp.device}/EFI/Microsoft/Boot/BCD",
                 )
             )
@@ -187,7 +192,11 @@ class RecoveryEngine:
             actions.append(
                 ActionItem(
                     category="BCD",
-                    description="Deploy and configure PCAT BCD registry hive",
+                    description=(
+                        "Keep the existing PCAT BCD registry hive when it is valid and already "
+                        "references this installation; otherwise deploy and configure a new one "
+                        "(--rebuild-bcd always regenerates)"
+                    ),
                     target_path=f"{windows.partition.mount_point or windows.partition.device}/Boot/BCD",
                 )
             )
@@ -207,7 +216,71 @@ class RecoveryEngine:
             fix_mbr=fix_mbr,
             force_mbr=force_mbr,
             force_boot_flag=force_boot_flag,
+            rebuild_bcd=rebuild_bcd,
         )
+
+    def _reusable_bcd_reason(
+        self,
+        bcd_path: Path,
+        windows_partition,
+        esp_partition=None,
+    ) -> Optional[str]:
+        """Reason to keep an existing BCD, or None when it has to be regenerated.
+
+        A hive is kept only when it validates, carries Boot Manager entries, and its
+        device elements already reference the partitions this recovery targets; a
+        valid-but-pointing-elsewhere hive is rebuilt, not preserved.
+        """
+        bcd_path = Path(bcd_path)
+        if not bcd_path.exists():
+            return None
+        info = self.bcd.inspect_bcd(bcd_path)
+        if not info["valid_hive"]:
+            return None
+        if not info["has_bootmgr_guid"]:
+            return None
+        for part in (windows_partition, esp_partition):
+            guid = getattr(part, "part_uuid", None) if part else None
+            if guid and self.bcd.bcd_contains_guid(bcd_path, guid) is False:
+                return None
+        return "valid hive referencing this Windows installation"
+
+    def _deploy_bcd_step(
+        self,
+        plan: RecoveryPlan,
+        target_bcd: Path,
+        boot_mode: BootMode,
+        messages: List[str],
+        errors: List[str],
+        src_template=None,
+        esp_root=None,
+    ) -> None:
+        """Keep a usable BCD hive, otherwise deploy and configure a new one."""
+        if not getattr(plan, "rebuild_bcd", False):
+            keep_reason = self._reusable_bcd_reason(
+                target_bcd, plan.windows_target.partition, plan.esp_target
+            )
+            if keep_reason:
+                messages.append(f"Existing BCD at {target_bcd} retained ({keep_reason}); pass --rebuild-bcd to regenerate it")
+                return
+
+        bcd_ok = self.bcd.deploy_bcd(
+            target_path=target_bcd,
+            source_template=src_template if (src_template and src_template.exists()) else None,
+            boot_mode=boot_mode,
+            windows_partition=plan.windows_target.partition,
+            esp_partition=plan.esp_target,
+            description=plan.windows_target.product_name or "Windows",
+        )
+        if bcd_ok:
+            label = "BCD" if boot_mode == BootMode.UEFI else "legacy PCAT BCD"
+            messages.append(f"{label} hive created at {target_bcd}")
+        else:
+            detail = getattr(self.bcd, "last_error", None)
+            errors.append(
+                f"Failed to generate {'BCD' if boot_mode == BootMode.UEFI else 'legacy BCD'} hive at {target_bcd}"
+                + (f": {detail}" if detail else "")
+            )
 
     def _set_active_flag(self, disk: str, part_num: int) -> Tuple[bool, str, str]:
         """Mark one primary partition active and confirm the disk now reflects that."""
@@ -316,23 +389,9 @@ class RecoveryEngine:
                     if found and found.exists():
                         src_template = found
 
-                bcd_ok = self.bcd.deploy_bcd(
-                    target_path=target_bcd,
-                    source_template=src_template if (src_template and src_template.exists()) else None,
-                    boot_mode=BootMode.UEFI,
-                    windows_partition=plan.windows_target.partition,
-                    esp_partition=plan.esp_target,
-                    description=plan.windows_target.product_name or "Windows",
+                self._deploy_bcd_step(
+                    plan, target_bcd, BootMode.UEFI, messages, errors, src_template=src_template
                 )
-
-                if bcd_ok:
-                    messages.append(f"BCD hive successfully created at {target_bcd}")
-                else:
-                    detail = getattr(self.bcd, "last_error", None)
-                    errors.append(
-                        f"Failed to generate valid BCD hive at {target_bcd}"
-                        + (f": {detail}" if detail else "")
-                    )
 
                 # Step 4: NVRAM registration
                 if plan.update_nvram and plan.esp_target:
@@ -449,19 +508,7 @@ class RecoveryEngine:
 
                 # Step 3: Deploy and configure PCAT BCD
                 target_bcd = (esp_root or win_root) / "Boot" / "BCD"
-                bcd_ok = self.bcd.deploy_bcd(
-                    target_path=target_bcd,
-                    boot_mode=BootMode.BIOS,
-                    windows_partition=plan.windows_target.partition,
-                )
-                if bcd_ok:
-                    messages.append(f"Legacy BCD hive created at {target_bcd}")
-                else:
-                    detail = getattr(self.bcd, "last_error", None)
-                    errors.append(
-                        f"Failed to generate legacy BCD hive at {target_bcd}"
-                        + (f": {detail}" if detail else "")
-                    )
+                self._deploy_bcd_step(plan, target_bcd, BootMode.BIOS, messages, errors)
 
                 # Step 4: Verification checks
                 checks = verify_legacy_recovery(self.bcd, esp_root or win_root, plan.windows_target.partition)
