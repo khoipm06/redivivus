@@ -15,9 +15,11 @@ jobs:
       matrix:
         python-version: ["3.8", "3.9", "3.10", "3.11", "3.12", "3.13"]
         include:
-          # setup-python has no Python 3.8 build for ubuntu-latest (26.04); the last
-          # published 3.8 runner build is for 22.04.
+          # setup-python publishes no 3.8/3.9 x64 build for ubuntu-latest (26.04);
+          # the last published builds for those versions target 22.04.
           - python-version: "3.8"
+            os: ubuntu-22.04
+          - python-version: "3.9"
             os: ubuntu-22.04
 
     steps:
