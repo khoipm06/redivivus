@@ -118,6 +118,23 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
     warnings: List[str] = []
     recommendations: List[str] = []
 
+    print(f"  {bold('• Firmware Environment')} : {cyan('UEFI') if report.firmware_uefi else yellow('BIOS / Legacy')}")
+    print(f"  {bold('• Detected Boot Mode')}   : {cyan(report.system_boot_mode.value)}")
+    print(f"  {bold('• Windows Installations')}: {len(report.windows_installations)}")
+    print(f"  {bold('• EFI System Partitions')}: {len(report.esp_partitions)}")
+    if report.firmware_uefi:
+        print(f"  {bold('• NVRAM Boot Entries')}  : {len(report.nvram_entries)}")
+    print()
+
+    for win in report.windows_installations:
+        state = "bootable" if win.is_uefi_compatible() else "no UEFI boot files"
+        print(
+            f"  {bold('•')} {win.partition.device}: {win.product_name or 'Windows (NT)'} "
+            f"({state}, BCD-Template {'found' if win.has_bcd_template else 'missing'})"
+        )
+    if report.windows_installations:
+        print()
+
     if not report.windows_installations:
         issues.append("Fatal: No Windows installation was detected on any storage device.")
         recommendations.append("Ensure your Windows drive is attached and unlocked (e.g. BitLocker/cryptsetup if encrypted).")
@@ -156,7 +173,10 @@ def cmd_diagnose(args: argparse.Namespace) -> int:
             print(f"  {bold_yellow('[*]')} {rec}")
 
     if not issues:
-        print(bold_green("  [+] Diagnosis completed: System partitions appear healthy for Windows boot recovery."))
+        if warnings:
+            print(bold_yellow("  [~] Diagnosis completed: no fatal issues, but address the warnings above for a reliable recovery."))
+        else:
+            print(bold_green("  [+] Diagnosis completed: System partitions appear healthy for Windows boot recovery."))
 
     print()
     return 0 if not issues else 1

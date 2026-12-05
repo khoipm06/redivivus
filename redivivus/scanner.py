@@ -466,7 +466,9 @@ class SystemScanner:
         winload_exe = self._find_file_case_insensitive(sys32_dir, "winload.exe")
 
         # Extract product name / build if possible
-        product_name, version_build = self._detect_windows_version(win_dir, sys32_dir)
+        product_name, version_build = self._detect_windows_version(
+            win_dir, sys32_dir, partition_label=getattr(part, "label", None)
+        )
 
         rel_win_dir = "/" + str(win_dir.relative_to(root_dir)).replace("\\", "/")
         rel_sys32_dir = "/" + str(sys32_dir.relative_to(root_dir)).replace("\\", "/")
@@ -507,26 +509,85 @@ class SystemScanner:
         return None
 
     @staticmethod
-    def _detect_windows_version(win_dir: Path, sys32_dir: Path) -> Tuple[Optional[str], Optional[str]]:
-        # Heuristic 1: check build number from ntoskrnl or license file
-        license_rtf = SystemScanner._find_file_case_insensitive(win_dir, "license.rtf")
-        if not license_rtf:
-            license_rtf = SystemScanner._find_file_case_insensitive(sys32_dir, "license.rtf")
+    def _read_windows_registry_version(sys32_dir: Path) -> Tuple[Optional[str], Optional[str]]:
+        """Read the product version from the Windows SOFTWARE hive.
 
-        product_name = "Windows (NT)"
-        version_build = None
+        Returns (product_name, version_build); (None, None) when hivexget or the
+        hive is unavailable. Windows 10 Pro builds from 22000 up are Windows 11:
+        the registry keeps the older marketing name, so the build number decides.
+        """
+        config_dir = SystemScanner._find_dir_case_insensitive(sys32_dir, "config")
+        hive = None
+        if config_dir:
+            hive = SystemScanner._find_file_case_insensitive(config_dir, "SOFTWARE")
+        if not hive:
+            return None, None
+        hivexget = shutil.which("hivexget")
+        if not hivexget:
+            return None, None
 
-        if license_rtf:
+        def read(name: str) -> Optional[str]:
             try:
-                content = license_rtf.read_text(errors="ignore")[:2000]
-                if "Windows 11" in content:
-                    product_name = "Windows 11"
-                elif "Windows 10" in content:
-                    product_name = "Windows 10"
-                elif "Windows Server" in content:
-                    product_name = "Windows Server"
-            except Exception:
-                pass
+                proc = subprocess.run(
+                    [hivexget, str(hive), r"Microsoft\Windows NT\CurrentVersion", name],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    timeout=15,
+                )
+            except (OSError, subprocess.SubprocessError):
+                return None
+            if proc.returncode != 0:
+                return None
+            return proc.stdout.strip() or None
+
+        build = read("CurrentBuild")
+        display = read("DisplayVersion")
+        edition = read("EditionID")
+        registry_product = read("ProductName")
+
+        version_build = None
+        try:
+            build_num = int(build) if build else None
+        except ValueError:
+            build_num = None
+        if build:
+            version_build = build + (f" ({display} {edition})" if display and edition else "")
+        product_name = None
+        if build_num is not None and build_num >= 22000:
+            product_name = "Windows 11"
+        elif build_num is not None and build_num >= 10240:
+            product_name = "Windows 10"
+        elif registry_product:
+            product_name = registry_product
+        return product_name, version_build
+
+    @staticmethod
+    def _detect_windows_version(win_dir: Path, sys32_dir: Path, partition_label: Optional[str] = None) -> Tuple[Optional[str], Optional[str]]:
+        registry_product, build = SystemScanner._read_windows_registry_version(sys32_dir)
+        product_name = registry_product
+        version_build = build
+
+        if not product_name:
+            license_rtf = SystemScanner._find_file_case_insensitive(win_dir, "license.rtf")
+            if not license_rtf:
+                license_rtf = SystemScanner._find_file_case_insensitive(sys32_dir, "license.rtf")
+            if license_rtf:
+                try:
+                    content = license_rtf.read_text(errors="ignore")[:2000]
+                    if "Windows 11" in content:
+                        product_name = "Windows 11"
+                    elif "Windows 10" in content:
+                        product_name = "Windows 10"
+                    elif "Windows Server" in content:
+                        product_name = "Windows Server"
+                except Exception:
+                    pass
+
+        # license.rtf often names no product (its text varies by install); the
+        # GPT partition label usually does ("Windows 11", "Windows-SSD", ...).
+        if not product_name and partition_label and "windows" in partition_label.lower():
+            product_name = partition_label
 
         return product_name, version_build
 

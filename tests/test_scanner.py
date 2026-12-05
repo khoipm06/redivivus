@@ -1,7 +1,9 @@
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from redivivus.models import PartitionRole
 from redivivus.scanner import SystemScanner
@@ -277,6 +279,65 @@ class TestScanner(unittest.TestCase):
             self.assertTrue(win_inst.winload_exe_present)
             self.assertTrue(win_inst.is_uefi_compatible())
             self.assertTrue(win_inst.is_legacy_compatible())
+
+    def test_registry_version_detection_with_hivexget(self):
+        """CurrentBuild decides the marketing name; DisplayVersion and EditionID join the build."""
+        scanner = SystemScanner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            win_dir = tmppath / "Windows"
+            sys32_dir = win_dir / "System32"
+            config_dir = sys32_dir / "config"
+            config_dir.mkdir(parents=True)
+            hive = config_dir / "SOFTWARE"
+            hive.write_bytes(b"regf" + b"\x00" * 32)
+
+            fake_hivexget = tmppath / "hivexget"
+            fake_hivexget.write_text(
+                "#!/bin/sh\n"
+                'if [ "$3" = "CurrentBuild" ]; then echo 22631\n'
+                'elif [ "$3" = "DisplayVersion" ]; then echo 23H2\n'
+                'elif [ "$3" = "EditionID" ]; then echo Professional\n'
+                'elif [ "$3" = "ProductName" ]; then echo "Windows 10 Pro"\n'
+                "fi\n"
+            )
+            fake_hivexget.chmod(0o755)
+
+            env = {**os.environ, "PATH": f"{tmppath}:{os.environ.get('PATH', '')}"}
+            with patch.dict(os.environ, env, clear=False):
+                product, build = SystemScanner._read_windows_registry_version(sys32_dir)
+                self.assertEqual(product, "Windows 11")
+                self.assertEqual(build, "22631 (23H2 Professional)")
+
+            # A build in the Windows 10 range keeps that name despite the registry string.
+            fake_hivexget.write_text(
+                "#!/bin/sh\n"
+                'if [ "$3" = "CurrentBuild" ]; then echo 19045\n'
+                'elif [ "$3" = "DisplayVersion" ]; then echo 22H2\n'
+                'elif [ "$3" = "EditionID" ]; then echo Professional\n'
+                'elif [ "$3" = "ProductName" ]; then echo "Windows 10 Pro"\n'
+                "fi\n"
+            )
+            with patch.dict(os.environ, env, clear=False):
+                product, build = SystemScanner._read_windows_registry_version(sys32_dir)
+                self.assertEqual(product, "Windows 10")
+                self.assertEqual(build, "19045 (22H2 Professional)")
+
+    def test_partition_label_fallback_for_product_name(self):
+        """Without hivexget and without license.rtf, the partition label names the install."""
+        scanner = SystemScanner()
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmppath = Path(tmpdir)
+            win_dir = tmppath / "Windows"
+            sys32_dir = win_dir / "System32"
+            sys32_dir.mkdir(parents=True)
+            (sys32_dir / "ntoskrnl.exe").write_bytes(b"MZ\x90\x00")
+
+            part = scanner._parse_lsblk_json(SAMPLE_LSBLK_JSON["blockdevices"])[1]
+            part.label = "Windows 11"
+            product, build = SystemScanner._detect_windows_version(win_dir, sys32_dir, partition_label=part.label)
+            self.assertEqual(product, "Windows 11")
+            self.assertIsNone(build)
 
 
 if __name__ == "__main__":
