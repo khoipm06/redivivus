@@ -5,6 +5,7 @@ deploys boot assets, patches BCD, updates NVRAM, and verifies recovery integrity
 
 import os
 import shutil
+import time
 from pathlib import Path
 from typing import List, Optional
 
@@ -219,6 +220,55 @@ class RecoveryEngine:
             rebuild_bcd=rebuild_bcd,
         )
 
+    def _backup_legacy_boot_chain(
+        self,
+        boot_root: Path,
+        backup_dir: Optional[str],
+        messages: List[str],
+    ) -> Tuple[bool, Optional[str]]:
+        """Copy the existing \\Boot directory and bootmgr into a backup outside the partition.
+
+        Returns (ok, backup path); ok is False when a backup was required but failed.
+        """
+        boot_dir = boot_root / "Boot"
+        bootmgr = boot_root / "bootmgr"
+        if not boot_dir.exists() and not bootmgr.exists():
+            return True, None
+        if backup_dir:
+            parent = Path(backup_dir)
+            try:
+                parent.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return False, None
+        else:
+            parent = self.deployer.default_backup_parent()
+
+        if boot_dir.exists():
+            backed_up = self.deployer.backup_existing_boot_dir(boot_dir, backup_parent=parent)
+            if not backed_up:
+                return False, None
+            if bootmgr.exists():
+                try:
+                    shutil.copy2(bootmgr, backed_up / "bootmgr")
+                except (IOError, OSError, PermissionError):
+                    return False, None
+            messages.append(f"Saved pre-flight backup of the legacy boot chain to {backed_up}")
+            return True, str(backed_up)
+
+        # No \Boot directory: preserve the old loader on its own.
+        timestamp = time.strftime("%Y%m%d_%H%M%S")
+        target = parent / f"bootmgr-backup_{timestamp}"
+        suffix = 1
+        while target.exists():
+            target = parent / f"bootmgr-backup_{timestamp}_{suffix}"
+            suffix += 1
+        try:
+            shutil.copy2(bootmgr, target)
+        except (IOError, OSError, PermissionError):
+            return False, None
+        messages.append(f"Saved pre-flight backup of {bootmgr} to {target}")
+        return True, str(target)
+
     def _reusable_bcd_reason(
         self,
         bcd_path: Path,
@@ -421,8 +471,22 @@ class RecoveryEngine:
                 disk = plan.windows_target.partition.disk
                 is_mbr_disk = plan.windows_target.partition.pttype == "dos"
                 win_part_num = plan.windows_target.partition.part_num
+                boot_root = esp_root or win_root
 
-                # Step 1: repair the MBR boot code. A failure aborts before any other
+                # Step 1: Back up the legacy boot chain (\Boot and bootmgr) before the
+                # first write to the partition, matching the UEFI pre-flight backup.
+                if plan.backup_esp:
+                    backup_ok, legacy_backup = self._backup_legacy_boot_chain(boot_root, plan.backup_dir, messages)
+                    if not backup_ok:
+                        errors.append(
+                            "Backup of the existing legacy boot files failed; aborting before making "
+                            "any changes. Re-run with --no-backup to skip the backup step."
+                        )
+                        raise _EarlyExit
+                    if legacy_backup:
+                        backup_path_str = legacy_backup
+
+                # Step 2: repair the MBR boot code. A failure aborts before any other
                 # on-disk change (same policy as the UEFI pre-flight backup).
                 if is_mbr_disk and getattr(plan, "fix_mbr", True):
                     if win_part_num > 4:
@@ -497,21 +561,21 @@ class RecoveryEngine:
                             # install() verified the loader chainloads exactly this partition
                             plan.windows_target.partition.is_boot_flag = True
 
-                # Step 2: Deploy bootmgr and PCAT supporting assets
+                # Step 3: Deploy bootmgr and PCAT supporting assets
                 deploy_ok, actions, deploy_errs = self.deployer.deploy_legacy_boot_assets(
                     win_root=win_root,
-                    boot_root=esp_root or win_root,
+                    boot_root=boot_root,
                     dry_run=False,
                 )
                 messages.extend(actions)
                 errors.extend(deploy_errs)
 
-                # Step 3: Deploy and configure PCAT BCD
-                target_bcd = (esp_root or win_root) / "Boot" / "BCD"
+                # Step 4: Deploy and configure PCAT BCD
+                target_bcd = boot_root / "Boot" / "BCD"
                 self._deploy_bcd_step(plan, target_bcd, BootMode.BIOS, messages, errors)
 
-                # Step 4: Verification checks
-                checks = verify_legacy_recovery(self.bcd, esp_root or win_root, plan.windows_target.partition)
+                # Step 5: Verification checks
+                checks = verify_legacy_recovery(self.bcd, boot_root, plan.windows_target.partition)
         except _EarlyExit:
             # Preflight aborted before touching the ESP; errors already recorded.
             pass

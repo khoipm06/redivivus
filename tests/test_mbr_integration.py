@@ -431,6 +431,62 @@ class TestMbrInBiosRecovery(unittest.TestCase):
             self.assertEqual(disk_img.read_bytes()[0x1BE + 16], 0x80)
             self.assertEqual(disk_img.read_bytes()[0x1BE], 0x00)
 
+    def test_legacy_recovery_backs_up_boot_files_before_writing(self):
+        """The legacy path must back up \Boot and bootmgr, and abort when it cannot."""
+        from redivivus.engine import RecoveryEngine
+        from redivivus.nvram import NvramManager
+
+        class _StubBcd(BcdManager):
+            def deploy_bcd(self, target_path=None, **kwargs):
+                Path(target_path).write_bytes(b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le") + b"\x00" * 4096)
+                return True
+
+        def build_case(tmp):
+            win_root = Path(tmp) / "win"
+            (win_root / "Boot").mkdir(parents=True)
+            (win_root / "Boot" / "BCD").write_bytes(b"OLD-BCD")
+            (win_root / "bootmgr").write_bytes(b"OLD-BOOTMGR")
+            (win_root / "Windows" / "Boot" / "PCAT").mkdir(parents=True)
+            (win_root / "Windows" / "Boot" / "PCAT" / "bootmgr").write_bytes(b"BOOTMGR" * 300)
+
+            disk_img = Path(tmp) / "disk.img"
+            disk_img.write_bytes(_sample_sector())  # blank code, Windows entry active
+
+            part = PartitionInfo(
+                device=str(disk_img) + "p1", disk=str(disk_img), part_num=1, fstype="ntfs",
+                pttype="dos", is_boot_flag=True, role=PartitionRole.WINDOWS_OS,
+                mount_point=str(win_root), is_mounted=True,
+            )
+            win = WindowsInstallation(partition=part, product_name="Windows 11")
+            engine = RecoveryEngine(
+                bcd_manager=_StubBcd(),
+                nvram_manager=NvramManager(run_cmd_fn=lambda cmd: (0, "", "")),
+            )
+            return win_root, disk_img, win, engine
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win_root, disk_img, win, engine = build_case(tmp)
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS, backup_dir=str(Path(tmp) / "backups"))
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertTrue(result.success, result.errors)
+            backups = list((Path(tmp) / "backups").glob("Boot_backup_*"))
+            self.assertEqual(1, len(backups), "the legacy boot chain was backed up")
+            self.assertEqual(b"OLD-BCD", (backups[0] / "BCD").read_bytes())
+            self.assertEqual(b"OLD-BOOTMGR", (backups[0] / "bootmgr").read_bytes())
+
+        with tempfile.TemporaryDirectory() as tmp:
+            # An unwritable backup directory must abort before anything is written.
+            win_root, disk_img, win, engine = build_case(tmp)
+            before = disk_img.read_bytes()
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS, backup_dir="/proc/redivivus-cannot-exist")
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertFalse(result.success)
+            self.assertTrue(any("abort" in e.lower() for e in result.errors), result.errors)
+            self.assertEqual(b"OLD-BOOTMGR", (win_root / "bootmgr").read_bytes())
+            self.assertEqual(before, disk_img.read_bytes())
+
     def test_gpt_disk_gets_no_mbr_action(self):
         from redivivus.engine import RecoveryEngine
         from redivivus.models import BootMode
