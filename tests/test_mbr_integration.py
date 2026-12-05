@@ -432,7 +432,7 @@ class TestMbrInBiosRecovery(unittest.TestCase):
             self.assertEqual(disk_img.read_bytes()[0x1BE], 0x00)
 
     def test_legacy_recovery_backs_up_boot_files_before_writing(self):
-        """The legacy path must back up \Boot and bootmgr, and abort when it cannot."""
+        """The legacy path must back up the Boot directory and bootmgr, and abort when it cannot."""
         from redivivus.engine import RecoveryEngine
         from redivivus.nvram import NvramManager
 
