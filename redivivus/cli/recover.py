@@ -152,6 +152,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
             backup_dir=getattr(args, "backup_dir", None),
             fix_mbr=not getattr(args, "no_mbr", False),
             force_mbr=getattr(args, "force_mbr", False),
+            force_boot_flag=getattr(args, "force_boot_flag", False),
         )
 
         print(bold_cyan("\n[ Planned Recovery Actions ]"))

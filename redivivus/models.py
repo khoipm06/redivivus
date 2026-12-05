@@ -183,6 +183,7 @@ class RecoveryPlan:
     backup_dir: Optional[str] = None
     fix_mbr: bool = True
     force_mbr: bool = False
+    force_boot_flag: bool = False
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -207,6 +208,7 @@ class RecoveryPlan:
             "backup_dir": self.backup_dir,
             "fix_mbr": self.fix_mbr,
             "force_mbr": self.force_mbr,
+            "force_boot_flag": self.force_boot_flag,
         }
 
 

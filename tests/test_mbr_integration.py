@@ -265,6 +265,172 @@ class TestMbrInBiosRecovery(unittest.TestCase):
             self.assertFalse((win_root / "bootmgr").exists())
             self.assertTrue(any("active boot flag" in e for e in result.errors))
 
+    def test_foreign_boot_chain_keeps_its_active_flag(self):
+        """A working third-party loader keeps the flag; the tool must not hijack it."""
+        import struct
+
+        from redivivus.engine import RecoveryEngine
+        from redivivus.nvram import NvramManager
+
+        class _StubBcd(BcdManager):
+            def deploy_bcd(self, target_path=None, **kwargs):
+                Path(target_path).write_bytes(b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le") + b"\x00" * 4096)
+                return True
+
+        def grub_like_sector():
+            # Foreign boot code with a valid signature; entry 1 (Linux) active, Windows entry 2.
+            sector = bytearray(b"\xEB\x63\x90GRUB " + b"\x00" * (0x1B8 - 8))
+            sector += b"\x34\x12\x87\x56" + b"\x00\x00"
+            e1 = bytearray(16); e1[0] = 0x80; e1[4] = 0x83
+            e2 = bytearray(16); e2[0] = 0x00; e2[4] = 0x07
+            struct.pack_into("<I", e1, 8, 2048); struct.pack_into("<I", e1, 12, 2048)
+            struct.pack_into("<I", e2, 8, 4096); struct.pack_into("<I", e2, 12, 2048)
+            sector += e1 + e2 + b"\x00" * 32
+            sector += b"\x55\xaa"
+            return bytes(sector)
+
+        parted_calls = []
+
+        def fake_parted(cmd):
+            parted_calls.append(list(cmd))
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win_root = Path(tmp) / "win"
+            (win_root / "Windows" / "Boot" / "PCAT").mkdir(parents=True)
+            (win_root / "Windows" / "Boot" / "PCAT" / "bootmgr").write_bytes(b"BOOTMGR" * 300)
+
+            disk_img = Path(tmp) / "disk.img"
+            original = grub_like_sector()
+            disk_img.write_bytes(original)
+
+            part = PartitionInfo(
+                device=str(disk_img) + "p2", disk=str(disk_img), part_num=2, fstype="ntfs",
+                pttype="dos", is_boot_flag=False, role=PartitionRole.WINDOWS_OS,
+                mount_point=str(win_root), is_mounted=True,
+            )
+            win = WindowsInstallation(partition=part, product_name="Windows 11")
+
+            engine = RecoveryEngine(
+                bcd_manager=_StubBcd(),
+                nvram_manager=NvramManager(run_cmd_fn=lambda cmd: (0, "", "")),
+            )
+            engine.deployer._run_cmd = fake_parted
+
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS)
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertTrue(result.success, result.errors)
+            self.assertEqual([], parted_calls, "the active flag of a working third-party chain must not be moved")
+            self.assertEqual(disk_img.read_bytes()[:0x1B8], original[:0x1B8], "foreign MBR code untouched")
+
+    def test_our_loader_with_wrong_active_partition_gets_the_flag_moved(self):
+        """Our loader can only boot Windows if the Windows partition is active."""
+        import struct
+
+        from redivivus.engine import RecoveryEngine
+        from redivivus.nvram import NvramManager
+        from redivivus.mbr import build_mbr_sector
+
+        class _StubBcd(BcdManager):
+            def deploy_bcd(self, target_path=None, **kwargs):
+                Path(target_path).write_bytes(b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le") + b"\x00" * 4096)
+                return True
+
+        def ours_but_linux_active():
+            # Redivivus code already installed; entry 1 (Linux) active, Windows entry 2.
+            base = bytearray(build_mbr_sector(_sample_sector()))
+            base[0x1BE] = 0x80        # entry 1 active
+            base[0x1BE + 16] = 0x00   # entry 2 (Windows) not active
+            return bytes(base)
+
+        def fake_parted(cmd):
+            part_num = int(cmd[cmd.index("boot") - 1])
+            data = bytearray(disk_img.read_bytes())
+            for i in range(4):
+                entry = 0x1BE + i * 16
+                data[entry] = 0x80 if i == part_num - 1 else 0x00
+            disk_img.write_bytes(bytes(data))
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win_root = Path(tmp) / "win"
+            (win_root / "Windows" / "Boot" / "PCAT").mkdir(parents=True)
+            (win_root / "Windows" / "Boot" / "PCAT" / "bootmgr").write_bytes(b"BOOTMGR" * 300)
+
+            disk_img = Path(tmp) / "disk.img"
+            disk_img.write_bytes(ours_but_linux_active())
+
+            part = PartitionInfo(
+                device=str(disk_img) + "p2", disk=str(disk_img), part_num=2, fstype="ntfs",
+                pttype="dos", is_boot_flag=False, role=PartitionRole.WINDOWS_OS,
+                mount_point=str(win_root), is_mounted=True,
+            )
+            win = WindowsInstallation(partition=part, product_name="Windows 11")
+
+            engine = RecoveryEngine(
+                bcd_manager=_StubBcd(),
+                nvram_manager=NvramManager(run_cmd_fn=lambda cmd: (0, "", "")),
+            )
+            engine.deployer._run_cmd = fake_parted
+
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS)
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertTrue(result.success, result.errors)
+            written = disk_img.read_bytes()
+            self.assertEqual(written[0x1BE + 16], 0x80, "the Windows partition is now the active one")
+            self.assertTrue(any("active boot flag" in m for m in result.messages))
+
+    def test_force_boot_flag_moves_it_even_from_a_foreign_chain(self):
+        import struct
+
+        from redivivus.engine import RecoveryEngine
+        from redivivus.nvram import NvramManager
+        from redivivus.mbr import build_mbr_sector
+
+        class _StubBcd(BcdManager):
+            def deploy_bcd(self, target_path=None, **kwargs):
+                Path(target_path).write_bytes(b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le") + b"\x00" * 4096)
+                return True
+
+        def fake_parted(cmd):
+            part_num = int(cmd[cmd.index("boot") - 1])
+            data = bytearray(disk_img.read_bytes())
+            for i in range(4):
+                entry = 0x1BE + i * 16
+                data[entry] = 0x80 if i == part_num - 1 else 0x00
+            disk_img.write_bytes(bytes(data))
+            return 0, "", ""
+
+        with tempfile.TemporaryDirectory() as tmp:
+            win_root = Path(tmp) / "win"
+            (win_root / "Windows" / "Boot" / "PCAT").mkdir(parents=True)
+            (win_root / "Windows" / "Boot" / "PCAT" / "bootmgr").write_bytes(b"BOOTMGR" * 300)
+
+            disk_img = Path(tmp) / "disk.img"
+            disk_img.write_bytes(build_mbr_sector(_sample_sector()))  # entry 1 active, ours
+
+            part = PartitionInfo(
+                device=str(disk_img) + "p2", disk=str(disk_img), part_num=2, fstype="ntfs",
+                pttype="dos", is_boot_flag=False, role=PartitionRole.WINDOWS_OS,
+                mount_point=str(win_root), is_mounted=True,
+            )
+            win = WindowsInstallation(partition=part, product_name="Windows 11")
+
+            engine = RecoveryEngine(
+                bcd_manager=_StubBcd(),
+                nvram_manager=NvramManager(run_cmd_fn=lambda cmd: (0, "", "")),
+            )
+            engine.deployer._run_cmd = fake_parted
+
+            plan = engine.build_plan(windows=win, esp=None, boot_mode=BootMode.BIOS, force_boot_flag=True)
+            result = engine.execute_recovery(plan, win_root=win_root, esp_root=None)
+
+            self.assertTrue(result.success, result.errors)
+            self.assertEqual(disk_img.read_bytes()[0x1BE + 16], 0x80)
+            self.assertEqual(disk_img.read_bytes()[0x1BE], 0x00)
+
     def test_gpt_disk_gets_no_mbr_action(self):
         from redivivus.engine import RecoveryEngine
         from redivivus.models import BootMode

@@ -56,6 +56,7 @@ class RecoveryEngine:
         backup_dir: Optional[str] = None,
         fix_mbr: bool = True,
         force_mbr: bool = False,
+        force_boot_flag: bool = False,
     ) -> RecoveryPlan:
         """Constructs an atomic, step-by-step recovery plan."""
         actions: List[ActionItem] = []
@@ -145,7 +146,8 @@ class RecoveryEngine:
                                 f"cannot boot (missing 0x55AA signature or blank code): the Windows "
                                 f"partition {windows.partition.part_num} is marked active first, then "
                                 f"the loader is written and verified. Third-party boot code is "
-                                f"preserved unless --force-mbr."
+                                f"preserved unless --force-mbr, and its active flag is left alone "
+                                f"unless --force-boot-flag."
                             ),
                             target_path=windows.partition.disk,
                         )
@@ -204,6 +206,7 @@ class RecoveryEngine:
             backup_dir=backup_dir,
             fix_mbr=fix_mbr,
             force_mbr=force_mbr,
+            force_boot_flag=force_boot_flag,
         )
 
     def _set_active_flag(self, disk: str, part_num: int) -> Tuple[bool, str, str]:
@@ -382,6 +385,20 @@ class RecoveryEngine:
                             plan.windows_target.partition.is_boot_flag = (
                                 win_part_num in active_primary_entries(sector)
                             )
+                            # The active flag is only repaired when the disk belongs to our
+                            # loader (which cannot boot Windows without it) or when the user
+                            # asked for it: a third-party loader may not use the flag at all,
+                            # and taking it would hijack that boot chain.
+                            owns_disk = state.classification == "redivivus"
+                            if (owns_disk or plan.force_boot_flag) and active_primary_entries(sector) != [win_part_num]:
+                                flag_ok, flag_msg, flag_err = self._set_active_flag(disk, win_part_num)
+                                if not flag_ok:
+                                    errors.append(flag_err)
+                                    if owns_disk:
+                                        raise _EarlyExit
+                                else:
+                                    messages.append(flag_msg)
+                                    plan.windows_target.partition.is_boot_flag = True
                         else:
                             # 1a. Back up the sector before touching the disk.
                             if plan.backup_esp:
