@@ -102,15 +102,27 @@ def cmd_recover(args: argparse.Namespace) -> int:
                 if e.device == args.esp:
                     esp_target = e
                     break
-            if not esp_target:
-                # Honor an explicit ESP even if auto-detection missed it (e.g. unusual flags)
+            if esp_target is None:
+                # Honor an explicit ESP even when auto-detection missed it (unusual
+                # partition flags on some firmwares), but only for a partition that
+                # actually carries the EFI System Partition type GUID: a FAT partition
+                # without it is a data volume, and pointing boot files at one silos
+                # them where no firmware will ever look.
                 cand = next((p for p in report.partitions if p.device == args.esp), None)
-                if cand is not None and cand.fstype in ("vfat", "fat32", "fat16"):
+                if cand is not None and cand.fstype in ("vfat", "fat32", "fat16") and (
+                    cand.is_esp or getattr(args, "force_esp", False)
+                ):
+                    if not cand.is_esp:
+                        print(f"  {bold_yellow('Note:')} '{args.esp}' does not carry the EFI System Partition type GUID;")
+                        print("        using it as the ESP because --force-esp was given.")
                     cand.is_esp = True
                     esp_target = cand
-                    print(f"  {bold_yellow('Note:')} using '{args.esp}' as ESP even though it was not auto-detected.")
                 else:
-                    print(bold_red(f"Error: Specified ESP partition '{args.esp}' not found or is not a FAT/FAT32 partition."))
+                    reason = "not found" if cand is None else (
+                        "not a FAT/FAT32 partition" if cand.fstype not in ("vfat", "fat32", "fat16")
+                        else "not an EFI System Partition (missing the c12a7328- type GUID); pass --force-esp to override"
+                    )
+                    print(bold_red(f"Error: Specified ESP partition '{args.esp}' {reason}."))
                     return 1
         else:
             if not report.esp_partitions:
@@ -119,7 +131,11 @@ def cmd_recover(args: argparse.Namespace) -> int:
             # Prefer ESP on the same disk as Windows, or the first mounted ESP
             same_disk_esp = [e for e in report.esp_partitions if e.disk == windows_target.partition.disk]
             esp_target = same_disk_esp[0] if same_disk_esp else report.esp_partitions[0]
-            print(f"  {bold('Auto-selected ESP partition')}:        {esp_target.device} (on {esp_target.disk})")
+            reason = "on the same disk as Windows" if same_disk_esp else "first candidate"
+            print(f"  {bold('Auto-selected ESP partition')}:        {esp_target.device} (on {esp_target.disk}, {reason})")
+            others = [e.device for e in report.esp_partitions if e.device != esp_target.device]
+            if others:
+                print(f"  {bold('Other ESP candidates')}:              {', '.join(others)} (use --esp to select one)")
 
     # 3. Mount checks & preparation (only mounted if actually executing changes)
     win_mount = windows_target.partition.mount_point

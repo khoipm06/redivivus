@@ -250,6 +250,13 @@ class TestBcdPreservation(unittest.TestCase):
             backup = next(a for a in plan.actions if a.category == "Backup")
             self.assertIn(tmp, backup.description)
 
+    def test_bios_on_gpt_warns_that_the_recovery_cannot_boot(self):
+        """A legacy-mode plan on a GPT disk must not imply success."""
+        plan = RecoveryEngine().build_plan(windows=self._windows(), esp=None, boot_mode=BootMode.BIOS)
+        warning = next(a for a in plan.actions if a.category == "Warning")
+        self.assertIn("cannot make this machine boot", warning.description)
+        self.assertIn("--mode UEFI", warning.description)
+
     def test_rebuild_bcd_forces_regeneration(self):
         win_uuid = "12345678-1234-5678-1234-567812345678"
         with tempfile.TemporaryDirectory() as tmp:

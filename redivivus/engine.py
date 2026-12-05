@@ -166,6 +166,19 @@ class RecoveryEngine:
                 )
 
         else:
+            if windows.partition.pttype != "dos":
+                actions.append(
+                    ActionItem(
+                        category="Warning",
+                        description=(
+                            f"Legacy BIOS recovery cannot make this machine boot: "
+                            f"{windows.partition.disk} is a GPT disk and the firmware boots Windows "
+                            f"through UEFI, so the MBR is unused. Use --mode UEFI for an effective repair."
+                        ),
+                        target_path=windows.partition.disk,
+                    )
+                )
+
             # 0. Back up the legacy boot chain before anything is written.
             if backup_esp:
                 dest = Path(backup_dir) if backup_dir else BootDeployer.default_backup_parent()
