@@ -5,6 +5,7 @@ import unittest
 import uuid
 from pathlib import Path
 
+from redivivus import bcd
 from redivivus.bcd import BcdManager
 from redivivus.engine import RecoveryEngine
 from redivivus.models import (
@@ -106,6 +107,86 @@ class TestBcdPreservation(unittest.TestCase):
 
             self.assertEqual([], bcd.deployed, "a usable hive must not be regenerated")
             self.assertTrue(any("retained" in m for m in result.messages), result.messages)
+
+    def test_bcd_for_another_mbr_install_is_rebuilt(self):
+        """On MBR disks the hive is matched by partition offset + disk signature, not GUID."""
+        with tempfile.TemporaryDirectory() as tmp:
+            bcd_path = Path(tmp) / "BCD"
+            foreign_element = BcdManager.construct_partition_device_element(
+                partition_offset=1048576, disk_signature=0xDEADBEEF, is_gpt=False
+            )
+            own_element = BcdManager.construct_partition_device_element(
+                partition_offset=2097152, disk_signature=0x12345678, is_gpt=False
+            )
+            engine = RecoveryEngine(bcd_manager=_RecordingBcd())
+            target = PartitionInfo(
+                device="/dev/sda3", disk="/dev/sda", part_num=3, fstype="ntfs", pttype="dos",
+                role=PartitionRole.WINDOWS_OS, partition_offset=2097152, disk_signature=0x12345678,
+            )
+
+            bcd_path.write_bytes(
+                b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le")
+                + foreign_element + b"\x00" * 4096
+            )
+            self.assertIsNone(engine._reusable_bcd_reason(bcd_path, target, None),
+                              "a hive configured for another MBR install must be rebuilt")
+
+            # The same hive referencing this very install is kept.
+            bcd_path.write_bytes(
+                b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le")
+                + own_element + b"\x00" * 4096
+            )
+            self.assertIsNotNone(engine._reusable_bcd_reason(bcd_path, target, None))
+
+            # An unconfigured template (zeroed device elements) is not a usable hive.
+            bcd_path.write_bytes(
+                b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le")
+                + bcd.BcdManager._device_placeholder(0x05) + b"\x00" * 4096
+            )
+            self.assertIsNone(engine._reusable_bcd_reason(bcd_path, target, None))
+
+    def test_pcat_fallback_rejects_a_configured_foreign_hive(self):
+        """Without hivexsh, an already-configured source hive for another install must fail loudly."""
+        from unittest.mock import patch
+
+        with tempfile.TemporaryDirectory() as tmp:
+            foreign_element = BcdManager.construct_partition_device_element(
+                partition_offset=1048576, disk_signature=0xDEADBEEF, is_gpt=False
+            )
+            blob = (
+                b"regf" + b"\x00" * 64 + BcdManager.BOOTMGR_GUID.encode("utf-16le")
+                + BcdManager.WINDOWS_LOADER_GUID.encode("utf-16le")
+                + foreign_element + b"\x00" * 4096
+            )
+            source = Path(tmp) / "source-BCD"
+            source.write_bytes(blob)
+            target = Path(tmp) / "target-BCD"
+            target.write_bytes(blob)
+
+            other_install = PartitionInfo(
+                device="/dev/sda2", disk="/dev/sda", part_num=2, fstype="ntfs", pttype="dos",
+                role=PartitionRole.WINDOWS_OS, partition_offset=2097152, disk_signature=0x12345678,
+            )
+            mgr = BcdManager()
+            with patch("redivivus.bcd.shutil.which", return_value=None):
+                ok = mgr.deploy_bcd(
+                    target_path=target, source_template=source, boot_mode=BootMode.BIOS,
+                    windows_partition=other_install,
+                )
+            self.assertFalse(ok, "a configured hive for another install must not be adopted")
+            self.assertIn("different layout", mgr.last_error or "")
+
+            # The same hive configured for this very install is accepted as-is.
+            this_install = PartitionInfo(
+                device="/dev/sda2", disk="/dev/sda", part_num=2, fstype="ntfs", pttype="dos",
+                role=PartitionRole.WINDOWS_OS, partition_offset=1048576, disk_signature=0xDEADBEEF,
+            )
+            target.write_bytes(blob)
+            with patch("redivivus.bcd.shutil.which", return_value=None):
+                self.assertTrue(mgr.deploy_bcd(
+                    target_path=target, source_template=source, boot_mode=BootMode.BIOS,
+                    windows_partition=this_install,
+                ))
 
     def test_rebuild_bcd_forces_regeneration(self):
         win_uuid = "12345678-1234-5678-1234-567812345678"

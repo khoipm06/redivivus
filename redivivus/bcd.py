@@ -373,7 +373,7 @@ class BcdManager:
             placeholder = self._device_placeholder(0x05)
             count = content.count(placeholder)
             if count == 0:
-                return self._accept_configured_hive(content, ())
+                return self._accept_configured_hive(content, (windows_partition,))
             elem = self.construct_partition_device_element(
                 partition_offset=partition_offset,
                 disk_signature=disk_signature,
@@ -401,13 +401,11 @@ class BcdManager:
             )
             return False
         for part in partitions:
-            if not part or not part.part_uuid:
-                continue
-            needle = uuid.UUID(str(part.part_uuid).strip("{}")).bytes_le
-            if needle not in content:
+            if self._partition_reference_present(content, part) is False:
                 self.last_error = (
                     f"BCD template is already configured for a different layout and does not "
-                    f"reference partition {part.part_uuid}; reconfiguration requires hivex (hivexsh)."
+                    f"reference partition {getattr(part, 'part_uuid', None) or getattr(part, 'device', '?')}; "
+                    f"reconfiguration requires hivex (hivexsh)."
                 )
                 return False
         return True
@@ -556,6 +554,39 @@ class BcdManager:
             self.last_error = "hivexsh: " + (detail[-1] if detail else f"exit code {ret}")
             return False
         return True
+
+    def _partition_reference_present(self, content: bytes, partition: PartitionInfo) -> Optional[bool]:
+        """Whether a raw hive references the given partition (None if not verifiable).
+
+        MBR hives carry the partition start offset and the disk signature inside
+        the 88-byte device element; GPT hives carry the partition GUID.
+        """
+        if partition is None:
+            return None
+        if getattr(partition, "pttype", "gpt").lower() == "dos":
+            offset = getattr(partition, "partition_offset", 0)
+            signature = getattr(partition, "disk_signature", 0)
+            if not offset or not signature:
+                return None
+            element = self.construct_partition_device_element(
+                partition_offset=offset, disk_signature=signature, is_gpt=False
+            )
+            return element in content
+        if partition.part_uuid:
+            try:
+                needle = uuid.UUID(str(partition.part_uuid).strip("{}")).bytes_le
+            except (ValueError, AttributeError, TypeError):
+                return None
+            return needle in content
+        return None
+
+    def references_partition(self, bcd_path: Path, partition: Optional[PartitionInfo]) -> Optional[bool]:
+        """True/False if the hive references the given partition, None if not verifiable."""
+        try:
+            content = Path(bcd_path).read_bytes()
+        except OSError:
+            return None
+        return self._partition_reference_present(content, partition)
 
     @staticmethod
     def bcd_contains_guid(bcd_path: Path, guid: str) -> Optional[bool]:

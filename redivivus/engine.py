@@ -290,8 +290,9 @@ class RecoveryEngine:
         if not info["has_bootmgr_guid"]:
             return None
         for part in (windows_partition, esp_partition):
-            guid = getattr(part, "part_uuid", None) if part else None
-            if guid and self.bcd.bcd_contains_guid(bcd_path, guid) is False:
+            if part is None:
+                continue
+            if self.bcd.references_partition(bcd_path, part) is False:
                 return None
         return "valid hive referencing this Windows installation"
 
