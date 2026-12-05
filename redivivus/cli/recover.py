@@ -120,7 +120,8 @@ def cmd_recover(args: argparse.Namespace) -> int:
                 else:
                     reason = "not found" if cand is None else (
                         "not a FAT/FAT32 partition" if cand.fstype not in ("vfat", "fat32", "fat16")
-                        else "not an EFI System Partition (missing the c12a7328- type GUID); pass --force-esp to override"
+                        else "not an EFI System Partition (missing the "
+                             f"{SystemScanner.ESP_GPT_GUID} type GUID); pass --force-esp to override"
                     )
                     print(bold_red(f"Error: Specified ESP partition '{args.esp}' {reason}."))
                     return 1
@@ -184,6 +185,7 @@ def cmd_recover(args: argparse.Namespace) -> int:
             force_boot_flag=getattr(args, "force_boot_flag", False),
             rebuild_bcd=getattr(args, "rebuild_bcd", False),
             nvram_entries=report.nvram_entries,
+            current_boot_order=report.current_boot_order,
         )
 
         print(bold_cyan("\n[ Planned Recovery Actions ]"))

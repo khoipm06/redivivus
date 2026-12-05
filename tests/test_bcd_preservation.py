@@ -231,6 +231,53 @@ class TestBcdPreservation(unittest.TestCase):
         self.assertIn("Create a new", nvram.description)
         self.assertIn("efibootmgr -c", nvram.command)
 
+    def test_plan_shows_only_the_commands_the_engine_runs(self):
+        """An active entry that is already first needs no command at all."""
+        from redivivus.models import EfiBootEntry
+
+        esp_uuid = "11111111-2222-3333-4444-555555555555"
+        esp = PartitionInfo(
+            device="/dev/sda1", disk="/dev/sda", part_num=1, fstype="vfat", pttype="gpt",
+            role=PartitionRole.ESP, is_esp=True, part_uuid=esp_uuid,
+        )
+        win = WindowsInstallation(partition=self._windows().partition, product_name="Windows 11")
+        engine = RecoveryEngine()
+
+        active = EfiBootEntry(
+            boot_num="0001", label="Windows Boot Manager", active=True,
+            file_path="\\EFI\\Microsoft\\Boot\\bootmgfw.efi", partition_guid=esp_uuid,
+        )
+        plan = engine.build_plan(
+            windows=win, esp=esp, boot_mode=BootMode.UEFI, nvram_entries=[active],
+            current_boot_order=["0001", "0002"],
+        )
+        nvram = next(a for a in plan.actions if a.category == "NVRAM")
+        self.assertIsNone(nvram.command)
+        self.assertIn("nothing to change", nvram.description)
+
+        # Not first in the order: only the reordering runs, never the activation.
+        plan = engine.build_plan(
+            windows=win, esp=esp, boot_mode=BootMode.UEFI, nvram_entries=[active],
+            current_boot_order=["0002", "0001"], set_first=True,
+        )
+        nvram = next(a for a in plan.actions if a.category == "NVRAM")
+        self.assertEqual("efibootmgr -o 0001,0002", nvram.command)
+        self.assertNotIn("-a", nvram.command)
+
+        # Inactive entry: activation runs, and the order command lists the real order.
+        inactive = EfiBootEntry(
+            boot_num="0002", label="Windows Boot Manager", active=False,
+            file_path="\\EFI\\Microsoft\\Boot\\bootmgfw.efi", partition_guid=esp_uuid,
+        )
+        plan = engine.build_plan(
+            windows=win, esp=esp, boot_mode=BootMode.UEFI, nvram_entries=[inactive],
+            current_boot_order=["0003", "0002"], set_first=True,
+        )
+        nvram = next(a for a in plan.actions if a.category == "NVRAM")
+        self.assertEqual(
+            "efibootmgr -a -b 0002; efibootmgr -o 0002,0003", nvram.command
+        )
+
     def test_plan_states_the_backup_destination(self):
         with tempfile.TemporaryDirectory() as tmp:
             win = self._windows()

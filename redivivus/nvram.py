@@ -92,6 +92,28 @@ class NvramManager:
                 fallback = entry
         return fallback
 
+    @staticmethod
+    def planned_commands(
+        existing_entry: Optional[EfiBootEntry],
+        current_order: List[str],
+        set_first: bool,
+        create_cmd: List[str],
+    ) -> List[List[str]]:
+        """The exact efibootmgr commands an update will run, in order.
+
+        Shared by the recovery plan (so the preview cannot promise a command
+        the executor will not run) and by create_or_update_windows_entry.
+        """
+        if existing_entry is None:
+            return [list(create_cmd)]
+        commands: List[List[str]] = []
+        if not existing_entry.active:
+            commands.append(["efibootmgr", "-a", "-b", existing_entry.boot_num])
+        if set_first and (not current_order or current_order[0] != existing_entry.boot_num):
+            new_order = [existing_entry.boot_num] + [x for x in current_order if x != existing_entry.boot_num]
+            commands.append(["efibootmgr", "-o", ",".join(new_order)])
+        return commands
+
     def create_or_update_windows_entry(
         self,
         esp_partition: PartitionInfo,
@@ -132,9 +154,12 @@ class NvramManager:
             boot_num = existing_win.boot_num
             actions.append(f"Found existing Windows boot entry: Boot{boot_num} ({existing_win.label})")
 
+            planned = self.planned_commands(existing_win, current_order, set_first, [])
+            activate_cmd = next((c for c in planned if c[1] == "-a"), None)
+            order_cmd = next((c for c in planned if c[1] == "-o"), None)
+
             # Activate entry if inactive
-            if not existing_win.active:
-                activate_cmd = ["efibootmgr", "-a", "-b", boot_num]
+            if activate_cmd:
                 actions.append(f"Activate Boot{boot_num}: {' '.join(activate_cmd)}")
                 if not dry_run:
                     ret, stdout, stderr = self._run_cmd(activate_cmd)
@@ -142,9 +167,7 @@ class NvramManager:
                         errors.append(f"Failed to activate Boot{boot_num}: {stderr.strip()}")
 
             # Check if boot order needs adjustment
-            if set_first and (not current_order or current_order[0] != boot_num):
-                new_order = [boot_num] + [x for x in current_order if x != boot_num]
-                order_cmd = ["efibootmgr", "-o", ",".join(new_order)]
+            if order_cmd:
                 actions.append(f"Set boot order (Windows first): {' '.join(order_cmd)}")
                 if not dry_run:
                     ret, stdout, stderr = self._run_cmd(order_cmd)

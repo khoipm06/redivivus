@@ -60,6 +60,7 @@ class RecoveryEngine:
         force_boot_flag: bool = False,
         rebuild_bcd: bool = False,
         nvram_entries: Optional[List] = None,
+        current_boot_order: Optional[List[str]] = None,
     ) -> RecoveryPlan:
         """Constructs an atomic, step-by-step recovery plan."""
         actions: List[ActionItem] = []
@@ -134,29 +135,34 @@ class RecoveryEngine:
                 ) if nvram_entries is not None else None
                 if existing_entry is not None:
                     state = "active" if existing_entry.active else "inactive"
+                    planned = NvramManager.planned_commands(
+                        existing_entry, current_boot_order or [], set_first, []
+                    )
+                    commands = [" ".join(c) for c in planned]
                     nvram_desc = (
                         f"Reuse existing NVRAM entry Boot{existing_entry.boot_num} "
                         f"({existing_entry.label}, {state}) for this ESP"
-                        + ("" if existing_entry.active else ": re-activate it with efibootmgr -a")
-                        + (f" and move it to the front of the boot order (--set-first)" if set_first else
-                           "; existing boot order preserved")
                     )
-                    nvram_cmd = (
-                        None if existing_entry.active and not set_first
-                        else f"efibootmgr -a -b {existing_entry.boot_num}" + (
-                            f"; efibootmgr -o {existing_entry.boot_num},..." if set_first else ""
-                        )
-                    )
+                    if not existing_entry.active:
+                        nvram_desc += "; re-activate it"
+                    if set_first and (not current_boot_order or current_boot_order[0] != existing_entry.boot_num):
+                        nvram_desc += "; move it to the front of the boot order"
+                    if not commands:
+                        nvram_desc += "; already active with the boot order requested, nothing to change"
+                    nvram_cmd = "; ".join(commands) if commands else None
                 else:
+                    create_cmd = [
+                        "efibootmgr", "-c", "-d", esp.disk, "-p", str(esp.part_num),
+                        "-L", NvramManager.DEFAULT_LABEL, "-l", NvramManager.DEFAULT_LOADER_PATH,
+                    ]
                     nvram_desc = (
                         f"Create a new 'Windows Boot Manager' NVRAM entry for {esp.disk} part {esp.part_num}"
                         + (", moving it to the front of the boot order (--set-first)" if set_first else
                            " without changing the existing boot order")
                     )
-                    nvram_cmd = (
-                        f"efibootmgr -c -d {esp.disk} -p {esp.part_num} -L 'Windows Boot Manager' "
-                        f"-l '\\EFI\\Microsoft\\Boot\\bootmgfw.efi'"
-                    )
+                    if set_first:
+                        nvram_desc += "; the current boot order stays intact"
+                    nvram_cmd = " ".join(create_cmd)
                 actions.append(
                     ActionItem(
                         category="NVRAM",
